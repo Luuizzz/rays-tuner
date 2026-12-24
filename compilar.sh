@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# Sin rutas de la máquina dentro del .exe, para que dos equipos obtengan el mismo archivo.
+# Quita del .exe las rutas de la máquina y la fecha, para poder repetir la compilación.
 export RUSTFLAGS="--remap-path-prefix=$PWD=/rays-tuner --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo -Clink-arg=-Wl,--no-insert-timestamp"
 cargo build --release --locked --target x86_64-pc-windows-gnu --target-dir target/win
 

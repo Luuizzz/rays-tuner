@@ -93,7 +93,7 @@ cargo test
 cargo build --release
 ```
 
-El `.exe` de cada versión lo compila [GitHub Actions](.github/workflows/compilar.yml) desde este código, con las versiones fijadas en `rust-toolchain.toml` y `Cargo.lock`. Para obtenerlo en Ubuntu 24.04, instala `mingw-w64` y ejecuta `./compilar.sh`.
+El `.exe` de cada versión lo compila [GitHub Actions](.github/workflows/compilar.yml) desde este código, con las versiones fijadas en `rust-toolchain.toml` y `Cargo.lock`. Para obtenerlo en Ubuntu 24.04, instala `mingw-w64` y ejecuta `./compilar.sh`. Sale idéntico byte a byte si usas las mismas rutas que GitHub: el código en `/home/runner/work/rays-tuner/rays-tuner` y Rust en `/home/runner`. En otras rutas cambia el orden de algunas tablas internas.
 
 Desde la 1.1.2 puedes comprobar que un `.exe` salió de este repositorio:
 
