@@ -2,7 +2,7 @@
 
 Ecualizador local para los Moondrop Rays en Windows. Escrito en Rust, sin navegador y sin conexión a internet.
 
-**[Descargar la última versión](https://github.com/Luuizzz/rays-tuner/releases/latest)**: un solo `.exe`, sin instalador.
+**[Descargar la última versión](https://github.com/Luuizzz/rays-tuner/raw/descargas/rays-tuner.exe)**: un solo `.exe`, sin instalador.
 
 ![Rays Tuner con la respuesta real de los Rays](docs/ecualizador.png)
 
