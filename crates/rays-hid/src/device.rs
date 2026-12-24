@@ -65,6 +65,11 @@ impl Snapshot {
         self.bands.iter().filter(|b| b.matches_our_math()).count()
     }
 
+    /// Diferencia de la banda que peor coincide, en dB.
+    pub fn worst_deviation_db(&self) -> Option<f64> {
+        self.bands.iter().map(|b| b.deviation_db()).try_fold(0.0, |worst: f64, d| Some(worst.max(d?)))
+    }
+
     pub fn profile(&self) -> Profile {
         let mut profile = Profile::flat("Mis Rays");
         for (slot, raw) in profile.bands.iter_mut().zip(&self.bands) {
@@ -83,7 +88,7 @@ impl Snapshot {
         let bands: Vec<_> = self
             .bands
             .iter()
-            .map(|raw| serde_json::json!({ "raw": raw.hex(), "decoded": raw.band(), "verified": raw.matches_our_math() }))
+            .map(|raw| serde_json::json!({ "raw": raw.hex(), "decoded": raw.band(), "deviation_db": raw.deviation_db() }))
             .collect();
         let doc = serde_json::json!({
             "format": 1,
@@ -162,7 +167,7 @@ mod tests {
     #[test]
     fn detects_coefficients_that_do_not_match() {
         let mut snap = read_snapshot(&mut SimDevice::default()).unwrap();
-        snap.bands[2].0[4] ^= 0x40;
+        snap.bands[2].0[7] ^= 0x08;
         assert_eq!(snap.verified_bands(), BAND_COUNT - 1);
     }
 

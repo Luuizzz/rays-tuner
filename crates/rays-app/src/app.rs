@@ -371,9 +371,11 @@ impl RaysApp {
             (format!("La banda {} no cabe en el DSP. Baja su ganancia o sube su Q", i + 1), DANGER, why.to_string())
         } else if let (true, Some(s)) = (on_device, self.snapshot()) {
             let n = s.verified_bands();
+            let worst =
+                s.worst_deviation_db().map_or("hay una banda ilegible".to_owned(), |d| format!("diferencia máxima {d:.3} dB"));
             let color = if n == BAND_COUNT { TEXT_2 } else { WARN };
-            let text = format!("Preset {}. {n} de {BAND_COUNT} bandas coinciden con nuestro cálculo", s.preset_name());
-            (text, color, "Recalculamos los coeficientes de cada banda y los comparamos con los del DSP".into())
+            let text = format!("Preset {}. {n} de {BAND_COUNT} bandas coinciden con nuestro cálculo ({worst})", s.preset_name());
+            (text, color, "Recalculamos cada banda y la comparamos con la que guarda el DSP".into())
         } else {
             ("Perfil guardado en este equipo".to_owned(), TEXT_2, self.store.dir().display().to_string())
         };

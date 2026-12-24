@@ -1,4 +1,4 @@
-use rays_core::{BAND_COUNT, Band, Biquad, FilterKind, pack, unpack};
+use rays_core::{BAND_COUNT, Band, Biquad, FilterKind, log_frequencies, unpack};
 
 pub const VENDOR_ID: u16 = 0x35D8;
 pub const PRODUCT_ID: u16 = 0x011B;
@@ -7,6 +7,9 @@ pub const REPORT_LEN: usize = 64;
 pub const RAW_BAND_LEN: usize = 33;
 
 const OP_READ: u8 = 0x80;
+
+/// Cubre el redondeo de Q y ganancia a 1/256, muy por debajo de lo audible.
+const TOLERANCE_DB: f64 = 0.1;
 
 /// Lecturas disponibles. No existe equivalente para escribir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,15 +108,22 @@ impl RawBand {
         unpack(self.coefficients())
     }
 
-    /// Si nuestro cálculo reproduce los coeficientes guardados en el DSP.
-    /// Tolera el redondeo del último bit.
-    pub fn matches_our_math(&self) -> bool {
-        let Some(band) = self.band() else { return false };
+    /// Mayor diferencia audible, en dB, entre los coeficientes del DSP y los nuestros.
+    /// `None` si la banda es ilegible.
+    ///
+    /// No se comparan los coeficientes bit a bit: la web los calcula con los valores originales
+    /// (Q = 0.2) y guarda al lado una copia redondeada a 1/256 (Q = 0.1992), que es la que leemos.
+    pub fn deviation_db(&self) -> Option<f64> {
+        let band = self.band()?;
         if band.kind == FilterKind::Off {
-            return true;
+            return Some(0.0);
         }
-        let stored = self.coefficients();
-        pack(&band.biquad()).is_ok_and(|ours| ours.iter().zip(stored).all(|(a, b)| a.abs_diff(b) <= 2))
+        let (stored, ours) = (self.biquad(), band.biquad());
+        Some(log_frequencies(256).map(|f| (stored.gain_db(f) - ours.gain_db(f)).abs()).fold(0.0, f64::max))
+    }
+
+    pub fn matches_our_math(&self) -> bool {
+        self.deviation_db().is_some_and(|d| d <= TOLERANCE_DB)
     }
 }
 
@@ -155,6 +165,23 @@ mod tests {
     fn versions() {
         assert!(firmware_at_least("0.2", [0, 2]) && firmware_at_least("1", [0, 2]) && firmware_at_least("0.10.1", [0, 2]));
         assert!(!firmware_at_least("0.1", [0, 2]) && !firmware_at_least("beta", [0, 2]) && !firmware_at_least("", [0, 2]));
+    }
+
+    #[test]
+    fn rounding_stays_within_tolerance_but_real_errors_do_not() {
+        for freq in [20.0, 37.0, 1000.0, 20_000.0] {
+            for gain in [-12.0, -4.9, 0.3, 12.0] {
+                for q in [0.1, 0.2, 0.71, 3.3, 10.0] {
+                    let exact = Band::peaking(freq, gain, q);
+                    let difference = |other: Band| {
+                        let (a, b) = (exact.biquad(), other.biquad());
+                        log_frequencies(256).map(|f| (a.gain_db(f) - b.gain_db(f)).abs()).fold(0.0, f64::max)
+                    };
+                    assert!(difference(exact.quantized()) < TOLERANCE_DB, "{exact:?}");
+                    assert!(difference(Band { gain: gain + 0.2, ..exact }) > TOLERANCE_DB, "{exact:?}");
+                }
+            }
+        }
     }
 
     #[test]

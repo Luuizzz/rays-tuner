@@ -21,7 +21,7 @@ impl Default for SimDevice {
     fn default() -> Self {
         let mut profile = Profile::flat("Simulado");
         profile.bands = [
-            Band::peaking(38.0, 3.5, 0.8),
+            Band::peaking(38.0, 3.5, 0.2),
             Band::peaking(120.0, -1.5, 0.9),
             Band::peaking(260.0, -2.0, 1.1),
             Band::peaking(700.0, 0.8, 1.2),
@@ -36,9 +36,11 @@ impl Default for SimDevice {
 
 impl SimDevice {
     fn band_payload(&self, index: u8) -> Option<Vec<u8>> {
-        let band = self.profile.bands.get(usize::from(index))?.quantized();
+        // Como la web oficial: coeficientes con los valores originales y parámetros redondeados.
+        let exact = self.profile.bands.get(usize::from(index))?;
+        let band = exact.quantized();
         let mut out = vec![0, index, 0, 0];
-        for c in pack(&band.biquad()).ok()? {
+        for c in pack(&exact.biquad()).ok()? {
             out.extend(c.to_le_bytes());
         }
         out.extend((band.freq as u16).to_le_bytes());
