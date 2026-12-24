@@ -9,6 +9,20 @@ use crate::protocol::{CUSTOM_PRESET, RawBand, Write, encode_gain};
 const AFTER_WRITE: Duration = Duration::from_millis(30);
 const AFTER_PRESET: Duration = Duration::from_millis(150);
 const AFTER_SAVE: Duration = Duration::from_millis(300);
+/// Pausa entre relecturas, por si el DSP tarda en reflejar lo enviado.
+const BEFORE_RETRY: Duration = Duration::from_millis(200);
+const CHECKS: usize = 3;
+/// El firmware puede redondear el pre-gain. Hasta aquí solo cambia un poco el volumen.
+const PRE_GAIN_TOLERANCE_DB: f32 = 1.0;
+
+/// Resultado de releer los auriculares tras un envío.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Check {
+    /// Diferencia que impide guardar en flash. `None` si suena lo que enviamos.
+    pub problem: Option<String>,
+    /// Todo lo que no es idéntico, con los bytes enviados y leídos. Vacío si todo coincide.
+    pub detail: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Target {
@@ -22,6 +36,8 @@ pub struct Session<T> {
     io: T,
     saved: Snapshot,
     now: Target,
+    /// `now` coincide con lo que hay en los auriculares. Si no, se reenvía todo.
+    sure: bool,
 }
 
 fn target_of(saved: &Snapshot) -> Target {
@@ -31,7 +47,7 @@ fn target_of(saved: &Snapshot) -> Target {
 impl<T: Transport> Session<T> {
     pub fn open(mut io: T) -> Result<Self, Error> {
         let saved = read_snapshot(&mut io)?;
-        Ok(Self { now: target_of(&saved), saved, io })
+        Ok(Self { now: target_of(&saved), saved, io, sure: true })
     }
 
     pub fn saved(&self) -> &Snapshot {
@@ -49,8 +65,8 @@ impl<T: Transport> Session<T> {
         Ok(())
     }
 
-    fn write_pre_gain(&mut self, value: i16) -> Result<(), Error> {
-        if value != self.now.pre_gain {
+    fn write_pre_gain(&mut self, value: i16, force: bool) -> Result<(), Error> {
+        if force || value != self.now.pre_gain {
             self.write(Write::PreGain(value), AFTER_WRITE)?;
             self.now.pre_gain = value;
         }
@@ -60,8 +76,9 @@ impl<T: Transport> Session<T> {
     /// Lleva la RAM a `target`. Baja el volumen antes de cambiar las bandas y lo sube después,
     /// para que nunca suene más fuerte de lo previsto a mitad del cambio.
     fn go_to(&mut self, target: &Target) -> Result<(), Error> {
-        self.write_pre_gain(target.pre_gain.min(self.now.pre_gain))?;
-        let entering = self.now.preset != target.preset;
+        let force = !std::mem::replace(&mut self.sure, false);
+        self.write_pre_gain(target.pre_gain.min(self.now.pre_gain), force)?;
+        let entering = force || self.now.preset != target.preset;
         if entering {
             self.write(Write::Preset(target.preset), AFTER_PRESET)?;
             self.now.preset = target.preset;
@@ -79,7 +96,9 @@ impl<T: Transport> Session<T> {
             }
         }
         self.now.bands = target.bands;
-        self.write_pre_gain(target.pre_gain)
+        self.write_pre_gain(target.pre_gain, force)?;
+        self.sure = true;
+        Ok(())
     }
 
     /// Hace sonar un perfil sin guardarlo.
@@ -94,16 +113,59 @@ impl<T: Transport> Session<T> {
         self.go_to(&Target { preset: CUSTOM_PRESET, bands, pre_gain: encode_gain(profile.effective_pre_gain()) })
     }
 
-    /// Relee el dispositivo y comprueba que tiene lo que enviamos.
-    pub fn verify(&mut self) -> Result<(), Error> {
-        let read = read_snapshot(&mut self.io)?;
-        let bands = self.now.preset != CUSTOM_PRESET || read.bands.iter().zip(&self.now.bands).all(|(a, b)| a.same_filter(b));
-        let gain = read.pre_gain.map(encode_gain) == Some(self.now.pre_gain);
-        if read.preset == self.now.preset && bands && gain {
-            Ok(())
-        } else {
-            Err(Error::Protocol("los Rays no tienen lo que enviamos"))
+    /// Relee el dispositivo y lo compara con lo enviado. Solo falla si se pierde la conexión:
+    /// una diferencia se informa, pero no interrumpe lo que suena.
+    pub fn verify(&mut self) -> Result<Check, Error> {
+        let mut check = Check::default();
+        for attempt in 0..CHECKS {
+            if attempt > 0 {
+                self.io.settle(BEFORE_RETRY);
+            }
+            check = match read_snapshot(&mut self.io) {
+                Ok(read) => self.compare(&read),
+                Err(Error::Protocol(what)) => Check { problem: Some(what.into()), detail: what.into() },
+                Err(e) => return Err(e),
+            };
+            if check.problem.is_none() {
+                break;
+            }
         }
+        self.sure &= check.problem.is_none();
+        Ok(check)
+    }
+
+    fn compare(&self, read: &Snapshot) -> Check {
+        let (mut problems, mut detail) = (Vec::new(), Vec::new());
+        if read.preset != self.now.preset {
+            let text = format!("preset {} enviado, {} leído", self.now.preset, read.preset);
+            problems.push(text.clone());
+            detail.push(text);
+        }
+        let sent = f32::from(self.now.pre_gain) / 256.0;
+        if read.pre_gain != Some(sent) {
+            let got = read.pre_gain.map_or("nada".to_owned(), |g| format!("{g:.2} dB"));
+            let text = format!("pre-gain {sent:.2} dB enviado, {got} leído");
+            if read.pre_gain.is_none_or(|g| (g - sent).abs() > PRE_GAIN_TOLERANCE_DB) {
+                problems.push(text.clone());
+            }
+            detail.push(text);
+        }
+        if self.now.preset == CUSTOM_PRESET {
+            for (i, (sent, got)) in self.now.bands.iter().zip(&read.bands).enumerate() {
+                if got.same_filter(sent) {
+                    continue;
+                }
+                let gap = sent.difference_db(got).map_or("ilegible".to_owned(), |d| format!("difiere {d:.3} dB"));
+                if !got.sounds_like(sent) {
+                    problems.push(format!("banda {} {gap}", i + 1));
+                }
+                detail.push(format!("banda {} {gap}\n  enviado {}\n  leído   {}", i + 1, sent.hex(), got.hex()));
+            }
+        }
+        if !detail.is_empty() {
+            detail.insert(0, format!("firmware {}", read.firmware.as_deref().unwrap_or("desconocido")));
+        }
+        Check { problem: (!problems.is_empty()).then(|| problems.join(", ")), detail: detail.join("\n") }
     }
 
     /// Vuelve a lo guardado en flash.
@@ -113,10 +175,14 @@ impl<T: Transport> Session<T> {
 
     /// Guarda en flash lo que suena ahora. Primero verifica que sea correcto.
     pub fn save(&mut self) -> Result<(), Error> {
-        self.verify()?;
+        if self.verify()?.problem.is_some() {
+            return Err(Error::Protocol("los Rays no tienen lo que enviamos, así que no lo guardé"));
+        }
         self.write(Write::SaveEq, AFTER_SAVE)?;
         self.write(Write::SaveGains, AFTER_SAVE)?;
-        self.verify()?;
+        if self.verify()?.problem.is_some() {
+            return Err(Error::Protocol("se guardó, pero al releerlo no coincide"));
+        }
         self.saved = read_snapshot(&mut self.io)?;
         self.now = target_of(&self.saved);
         Ok(())
@@ -143,7 +209,7 @@ mod tests {
     fn preview_sounds_but_is_lost_on_unplug() {
         let mut s = open();
         s.preview(&bass()).unwrap();
-        s.verify().unwrap();
+        assert_eq!(s.verify().unwrap(), Check::default());
         assert!(s.is_previewing());
         assert_ne!(s.io.ram, s.io.flash);
         assert_eq!(s.io.flash_writes, 0);
@@ -191,7 +257,7 @@ mod tests {
         (sim.ram.preset, sim.flash.preset) = (3, 3);
         let mut s = Session::open(sim).unwrap();
         s.preview(&bass()).unwrap();
-        s.verify().unwrap();
+        assert_eq!(s.verify().unwrap(), Check::default());
         assert_eq!(s.io.ram.preset, CUSTOM_PRESET);
         s.restore().unwrap();
         assert_eq!((s.io.ram.preset, s.io.ram.pre_gain), (3, s.io.flash.pre_gain));
@@ -223,5 +289,49 @@ mod tests {
         let mut s = Session::open(sim).unwrap();
         assert!(s.preview(&bass()).is_err());
         assert_eq!(s.io.ram, before);
+    }
+
+    #[test]
+    fn harmless_rounding_by_the_firmware_does_not_block_saving() {
+        let mut s = open();
+        (s.io.pre_gain_step, s.io.coefficient_mask) = (128, !0xF);
+        s.preview(&bass()).unwrap();
+        let check = s.verify().unwrap();
+        assert_eq!(check.problem, None);
+        assert!(check.detail.contains("pre-gain") && check.detail.contains("banda 1"), "{}", check.detail);
+        s.save().unwrap();
+        assert_eq!(s.io.flash_writes, 2);
+    }
+
+    #[test]
+    fn a_mismatch_is_explained_and_keeps_sounding() {
+        let mut s = open();
+        s.io.stuck_band = Some(0);
+        s.preview(&bass()).unwrap();
+        let heard = s.io.ram.clone();
+        let check = s.verify().unwrap();
+        assert!(check.problem.unwrap().starts_with("banda 1 difiere"));
+        assert_eq!(s.io.ram, heard);
+        s.io.stuck_band = None;
+        s.preview(&bass()).unwrap();
+        assert_eq!(s.verify().unwrap(), Check::default());
+    }
+
+    #[test]
+    fn restore_undoes_a_change_that_was_cut_short() {
+        let mut s = open();
+        s.io.fail_after = Some(4);
+        assert!(s.preview(&bass()).is_err());
+        assert_ne!(s.io.ram, SimDevice::default().ram);
+        s.restore().unwrap();
+        assert_eq!(s.io.ram, SimDevice::default().ram);
+    }
+
+    #[test]
+    fn a_silent_check_is_not_a_failure() {
+        let mut s = open();
+        s.preview(&bass()).unwrap();
+        s.io.drop_every = 1;
+        assert!(s.verify().unwrap().problem.is_some());
     }
 }

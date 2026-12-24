@@ -201,6 +201,18 @@ impl RawBand {
         Some(log_frequencies(256).map(|f| (stored.gain_db(f) - ours.gain_db(f)).abs()).fold(0.0, f64::max))
     }
 
+    /// Mayor diferencia, en dB, entre dos bandas: tanto en lo que filtran como en los parámetros
+    /// que declaran. `None` si alguna es ilegible.
+    pub fn difference_db(&self, other: &Self) -> Option<f64> {
+        let worst = |a: Biquad, b: Biquad| log_frequencies(256).map(|f| (a.gain_db(f) - b.gain_db(f)).abs()).fold(0.0, f64::max);
+        let declared = worst(self.band()?.biquad(), other.band()?.biquad());
+        Some(declared.max(worst(self.biquad(), other.biquad())))
+    }
+
+    pub fn sounds_like(&self, other: &Self) -> bool {
+        self.difference_db(other).is_some_and(|d| d <= TOLERANCE_DB)
+    }
+
     pub fn matches_our_math(&self) -> bool {
         self.deviation_db().is_some_and(|d| d <= TOLERANCE_DB)
     }

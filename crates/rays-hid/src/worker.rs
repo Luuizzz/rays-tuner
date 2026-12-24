@@ -8,7 +8,7 @@ use rays_core::Profile;
 
 use crate::device::{Error, Snapshot, Transport};
 use crate::protocol::{PRODUCT_ID, REPORT_ID, VENDOR_ID};
-use crate::session::Session;
+use crate::session::{Check, Session};
 use crate::sim::SimDevice;
 
 const POLL: Duration = Duration::from_millis(1500);
@@ -42,8 +42,8 @@ pub enum Link {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Link(Link),
-    /// La vista previa está sonando y verificada.
-    Previewing,
+    /// La vista previa está sonando y se releyó.
+    Previewing(Check),
     /// Se guardó en flash y se releyó.
     Saved(Box<Snapshot>),
     /// Falló una escritura. Se intentó volver a lo guardado.
@@ -137,7 +137,7 @@ impl Usb<'_> {
                             Err(_) => break None,
                         }
                     };
-                    if self.write(|s| s.preview(&profile)) {
+                    if self.write(|s| s.preview(&profile)).is_some() {
                         verify_at = Some(Instant::now() + QUIET);
                     }
                 }
@@ -147,7 +147,7 @@ impl Usb<'_> {
                 }
                 Ok(Command::Save) => {
                     verify_at = None;
-                    if self.write(Session::save)
+                    if self.write(Session::save).is_some()
                         && let Some(session) = &self.session
                     {
                         (self.emit)(Event::Saved(Box::new(session.saved().clone())));
@@ -164,8 +164,8 @@ impl Usb<'_> {
                 Err(RecvTimeoutError::Timeout) => {
                     if verify_at.is_some_and(|at| Instant::now() >= at) {
                         verify_at = None;
-                        if self.write(Session::verify) {
-                            (self.emit)(Event::Previewing);
+                        if let Some(check) = self.write(Session::verify) {
+                            (self.emit)(Event::Previewing(check));
                         }
                     }
                 }
@@ -180,15 +180,18 @@ impl Usb<'_> {
     }
 
     /// Ejecuta una escritura. Si falla, avisa e intenta dejar los auriculares como estaban.
-    fn write(&mut self, work: impl FnOnce(&mut Session<Box<dyn Transport>>) -> Result<(), Error>) -> bool {
-        let Some(session) = &mut self.session else { return false };
-        let Err(error) = work(session) else { return true };
+    fn write<R>(&mut self, work: impl FnOnce(&mut Session<Box<dyn Transport>>) -> Result<R, Error>) -> Option<R> {
+        let session = self.session.as_mut()?;
+        let error = match work(session) {
+            Ok(done) => return Some(done),
+            Err(error) => error,
+        };
         if session.restore().is_err() {
             self.session = None;
             self.known = None;
         }
         (self.emit)(Event::WriteFailed(error));
-        false
+        None
     }
 
     /// Busca los auriculares y abre la sesión si acaban de aparecer.
@@ -341,7 +344,7 @@ mod tests {
             profile.bands[1].gain = gain as f32;
             worker.send(Command::Preview(Box::new(profile.clone())));
         }
-        assert_eq!(next(&worker), Event::Previewing);
+        assert_eq!(next(&worker), Event::Previewing(Check::default()));
         worker.send(Command::Save);
         let Event::Saved(snapshot) = next(&worker) else { panic!("no guardó") };
         assert_eq!(snapshot.profile().bands[1].gain, 6.0);

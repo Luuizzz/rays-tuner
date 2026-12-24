@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use eframe::glow;
 use rays_core::{BAND_COUNT, Band, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_Q, Profile};
-use rays_hid::{Command, Event, Link, Snapshot, Worker};
+use rays_hid::{Check, Command, Event, Link, Snapshot, Worker};
 
 use crate::backdrop::Backdrop;
 use crate::curve::Curve;
@@ -30,7 +30,7 @@ enum Output {
     Saved,
     /// Enviando la vista previa.
     Sending,
-    /// Suena la vista previa, verificada.
+    /// Suena la vista previa y ya se releyó.
     Previewing,
     /// Guardando en flash.
     Storing,
@@ -102,6 +102,8 @@ pub struct RaysApp {
     output: Output,
     /// Último perfil enviado. `None` si suena lo leído de los auriculares.
     sent: Option<Profile>,
+    /// Resultado de releer la última vista previa.
+    check: Check,
     /// Hay un respaldo en disco, condición para escribir en flash.
     backed_up: bool,
     device: Option<Profile>,
@@ -133,6 +135,7 @@ impl RaysApp {
             link: Link::Searching,
             output: Output::Saved,
             sent: None,
+            check: Check::default(),
             backed_up: false,
             device: None,
             library,
@@ -288,9 +291,10 @@ impl RaysApp {
                     (self.output, self.sent) = (Output::Saved, None);
                     self.link = link;
                 }
-                Event::Previewing => {
+                Event::Previewing(check) => {
                     if self.output == Output::Sending {
                         self.output = Output::Previewing;
+                        self.check = check;
                     }
                 }
                 Event::Saved(snapshot) => {
@@ -308,7 +312,7 @@ impl RaysApp {
                     self.output = Output::Saved;
                     self.library.selected = None;
                     self.sent = None;
-                    self.say(ctx, format!("{e}. Volví a lo que tenías guardado"), DANGER);
+                    self.say(ctx, format!("{e}. Volví a tu sonido anterior"), DANGER);
                 }
             }
         }
@@ -471,6 +475,8 @@ impl RaysApp {
             (text, color, "Recalculamos cada banda y la comparamos con la que guarda el DSP".into())
         } else if let Some(why) = self.snapshot().and_then(Snapshot::write_blocker) {
             (format!("No puedo enviarlo a tus Rays: {why}"), WARN, String::new())
+        } else if let (Output::Previewing, Some(problem)) = (self.output, &self.check.problem) {
+            (format!("Suena, pero no puedo guardarlo: {problem}"), WARN, self.check.detail.clone())
         } else if self.snapshot().is_some() {
             let text = match self.output {
                 Output::Sending => "Enviando la vista previa",
@@ -496,7 +502,12 @@ impl RaysApp {
                 Rect::from_min_max(pos2(area.right() - 320.0, area.top() + 38.0), pos2(area.right(), area.top() + 70.0));
             ui.scope_builder(UiBuilder::new().max_rect(actions).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 let ready = self.output == Output::Previewing && self.backed_up && rejected.is_empty();
-                if primary_button(ui, icon::SAVE, "Guardar en los Rays", ready).clicked() {
+                if ready && self.check.problem.is_some() {
+                    if text_button(ui, icon::COPY, "Copiar diagnóstico").clicked() {
+                        ui.ctx().copy_text(self.check.detail.clone());
+                        self.say(ui.ctx(), "Diagnóstico copiado", OK);
+                    }
+                } else if primary_button(ui, icon::SAVE, "Guardar en los Rays", ready).clicked() {
                     self.output = Output::Storing;
                     self.worker.send(Command::Save);
                 }

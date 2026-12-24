@@ -117,6 +117,9 @@ impl Curve<'_> {
             paint.text(pos2(x, plot.bottom() + 18.0), Align2::CENTER_CENTER, text, theme::regular(11.0), TEXT_3);
         }
 
+        let note = "0 dB = tus Rays sin ecualizar";
+        paint.text(plot.right_top(), Align2::RIGHT_TOP, note, theme::regular(11.0), TEXT_3);
+
         let filters: Vec<Biquad> = shown.bands.iter().map(|b| b.biquad()).collect();
         let steps = (plot.width() / 2.0) as usize;
         let xs: Vec<f32> = (0..=steps).map(|i| plot.left() + plot.width() * i as f32 / steps as f32).collect();

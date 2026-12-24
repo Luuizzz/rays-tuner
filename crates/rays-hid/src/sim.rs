@@ -14,6 +14,11 @@ pub struct SimDevice {
     pub noise: bool,
     /// Ignora la escritura de esta banda.
     pub(crate) stuck_band: Option<usize>,
+    /// Redondeos que podría hacer un firmware real.
+    pub(crate) pre_gain_step: i16,
+    pub(crate) coefficient_mask: u8,
+    /// Falla una vez, tras este número de escrituras.
+    pub(crate) fail_after: Option<usize>,
     pub(crate) ram: State,
     pub(crate) flash: State,
     /// Pre-gain y mayor pico de la curva tras cada escritura, para detectar subidas de volumen.
@@ -48,6 +53,9 @@ impl Default for SimDevice {
             drop_every: 0,
             noise: false,
             stuck_band: None,
+            pre_gain_step: 1,
+            coefficient_mask: 0xFF,
+            fail_after: None,
             ram: state.clone(),
             flash: state,
             loudest: f64::MIN,
@@ -85,11 +93,13 @@ impl SimDevice {
             0x09 => {
                 let index = usize::from(payload[1]);
                 if self.stuck_band != Some(index) {
-                    self.ram.bands[index].0.copy_from_slice(payload);
+                    let band = &mut self.ram.bands[index].0;
+                    band.copy_from_slice(payload);
+                    band[4..24].iter_mut().step_by(4).for_each(|low| *low &= self.coefficient_mask);
                 }
             }
             0x0F => self.ram.preset = payload[0],
-            0x23 => self.ram.pre_gain = i16::from_le_bytes([payload[0], payload[1]]),
+            0x23 => self.ram.pre_gain = i16::from_le_bytes([payload[0], payload[1]]) / self.pre_gain_step * self.pre_gain_step,
             _ => {}
         }
         let filters = self.ram.bands.map(|b| b.biquad());
@@ -102,6 +112,12 @@ impl Transport for SimDevice {
     fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
         let (command, payload) = (frame[2], &frame[4..4 + usize::from(frame[3])]);
         if frame[1] == 0x01 {
+            if let Some(left) = self.fail_after {
+                self.fail_after = left.checked_sub(1);
+                if left == 0 {
+                    return Err(Error::Io("corte simulado".into()));
+                }
+            }
             self.write(command, payload);
             return Ok(());
         }

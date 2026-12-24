@@ -11,6 +11,6 @@ mod worker;
 
 pub use device::{Error, Snapshot, Transport, read_snapshot};
 pub use protocol::{PRODUCT_ID, RawBand, VENDOR_ID, firmware_at_least};
-pub use session::Session;
+pub use session::{Check, Session};
 pub use sim::SimDevice;
 pub use worker::{Command, Event, Link, Worker};
