@@ -1,0 +1,95 @@
+name: Compilar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: Publicar esta versión como release
+        type: boolean
+        default: false
+      notas:
+        description: Qué cambia en esta versión (opcional)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  probar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  compilar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends mingw-w64
+      - run: ./compilar.sh
+      - run: cat target/salida/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rays-tuner
+          path: target/salida/
+          if-no-files-found: error
+
+  publicar:
+    if: github.event_name == 'workflow_dispatch' && inputs.publicar && github.ref == 'refs/heads/main'
+    needs: [probar, compilar]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: publicar
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rays-tuner
+          path: salida
+      - name: Comprobar que la versión es nueva
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd salida && sha256sum --check SHA256SUMS)
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "refs/tags/$tag" >/dev/null; then
+            echo "::error::$tag ya está publicada. Sube la versión en Cargo.toml."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: salida/rays-tuner.exe
+      - name: Crear el release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NOTAS: ${{ inputs.notas }}
+        run: |
+          {
+            [ -z "$NOTAS" ] || printf '%s\n\n' "$NOTAS"
+            printf 'Compilado por GitHub Actions desde `%s`.\n\n' "$GITHUB_SHA"
+            printf 'SHA-256 de `rays-tuner.exe`:\n`%s`\n\n' "$(cut -d' ' -f1 salida/SHA256SUMS)"
+            printf 'Para comprobar su origen: `gh attestation verify rays-tuner.exe --repo %s`\n' "$GITHUB_REPOSITORY"
+          } > notas.md
+          gh release create "$TAG" salida/rays-tuner.exe salida/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Rays Tuner ${TAG#v}" --notes-file notas.md

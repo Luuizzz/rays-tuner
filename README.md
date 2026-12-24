@@ -86,9 +86,19 @@ Un filtro que no cabe en el DSP se rechaza con un aviso. Nunca se recorta, porqu
 
 ## Compilar
 
+En Windows o Linux:
+
 ```
 cargo test
 cargo build --release
+```
+
+El `.exe` de cada versión lo compila [GitHub Actions](.github/workflows/compilar.yml) desde este código, con las versiones fijadas en `rust-toolchain.toml` y `Cargo.lock`. Para obtenerlo en Ubuntu 24.04, instala `mingw-w64` y ejecuta `./compilar.sh`.
+
+Desde la 1.1.2 puedes comprobar que un `.exe` salió de este repositorio:
+
+```
+gh attestation verify rays-tuner.exe --repo Luuizzz/rays-tuner
 ```
 
 ## Protocolo
