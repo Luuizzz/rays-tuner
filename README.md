@@ -2,6 +2,10 @@
 
 Ecualizador local para los Moondrop Rays en Windows. Escrito en Rust, sin navegador y sin conexión a internet.
 
+**[Descargar la última versión](https://github.com/Luuizzz/rays-tuner/releases/latest)**: un solo `.exe`, sin instalador.
+
+![Rays Tuner con la respuesta real de los Rays](docs/ecualizador.png)
+
 ## Cómo escribe en los auriculares
 
 - **Vista previa:** al elegir o editar un perfil suena al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Descartar» o al salir de la app.
@@ -35,6 +39,8 @@ Si lo que tienen los Rays ya está entre tus perfiles, la app te dice en cuál. 
 - En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz, el idioma (español o inglés) y la carpeta de perfiles. Nada de eso se envía a los auriculares.
 
 ### Perfiles automáticos
+
+![Perfiles automáticos por juego y app de música](docs/automatico.png)
 
 En «Automático» eliges una app abierta y el perfil que le toca. Suenan sin guardarse en la memoria de los Rays.
 
@@ -85,6 +91,11 @@ cargo build --release
 
 VID `0x35D8`, PID `0x011B`, informe HID `0x4B`. El conocimiento del protocolo procede de la documentación de [MoonDropEQ](https://github.com/WinGua/MoonDropEQ) y [Hub Moon](https://github.com/miyukivigil/hub_moon). El código es propio.
 
-Las fuentes Inter y Lucide conservan sus licencias en `crates/rays-app/assets/fonts`.
+## Licencia
+
+El código es [MIT](LICENSE). Quedan fuera:
+
+- La medición de `crates/rays-app/src/response.rs`. Son datos de Moondrop, no nuestros, y se usan solo como referencia en la gráfica.
+- Las dependencias, la fuente Inter y los iconos Lucide. Sus licencias están en [LICENCIAS-DE-TERCEROS.txt](LICENCIAS-DE-TERCEROS.txt).
 
 Proyecto no oficial, sin relación con Moondrop.

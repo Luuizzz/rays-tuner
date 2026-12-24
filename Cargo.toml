@@ -7,6 +7,8 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
+license = "MIT"
+repository = "https://github.com/Luuizzz/rays-tuner"
 
 [workspace.dependencies]
 rays-core = { path = "crates/rays-core" }
