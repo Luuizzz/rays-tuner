@@ -81,6 +81,21 @@ pub fn resize_edges(ui: &Ui) {
     }
 }
 
+/// Oculta la ventana sin esconderla para el sistema, para que no parpadee al arrancar en la bandeja.
+#[cfg(windows)]
+pub fn cloak(window: &impl raw_window_handle::HasWindowHandle, on: bool) {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let value = i32::from(on);
+    // SAFETY: el atributo es un BOOL de cuatro bytes.
+    unsafe { DwmSetWindowAttribute(handle.hwnd.get() as _, DWMWA_CLOAK as _, (&raw const value).cast(), 4) };
+}
+
+#[cfg(not(windows))]
+pub fn cloak<W>(_: &W, _: bool) {}
+
 /// Esquinas redondeadas y sombra de Windows 11 en una ventana sin marco.
 #[cfg(windows)]
 pub fn round_corners(cc: &eframe::CreationContext<'_>) {

@@ -35,6 +35,7 @@ pub mod icon {
     pub const AUTO: &str = "\u{e1b4}";
     pub const DOWN: &str = "\u{e06d}";
     pub const PAUSE: &str = "\u{e12e}";
+    pub const PENCIL: &str = "\u{e1f9}";
     pub const PLAY: &str = "\u{e13c}";
     pub const PROFILE: &str = "\u{e29a}";
 }

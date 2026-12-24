@@ -8,6 +8,7 @@ mod files;
 mod motion;
 mod rules;
 mod settings;
+mod startup;
 mod store;
 mod system;
 mod theme;
@@ -32,6 +33,8 @@ fn main() -> eframe::Result {
     let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
     let dir = dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned());
     let settings = settings::Settings::load(&dir);
+    startup::repair();
+    let hidden = cfg!(windows) && std::env::args().any(|a| a == startup::HIDDEN);
     let simulate = std::env::args().any(|a| a == "--simulado");
     let viewport = ViewportBuilder::default()
         .with_title("Rays Tuner")
@@ -44,7 +47,7 @@ fn main() -> eframe::Result {
     let result = eframe::run_native(
         "Rays Tuner",
         options,
-        Box::new(move |cc| Ok(Box::new(app::RaysApp::new(cc, simulate, dir, settings)))),
+        Box::new(move |cc| Ok(Box::new(app::RaysApp::new(cc, simulate, hidden, dir, settings)))),
     );
     // En Windows no hay consola: sin este aviso la app se cerraría sin explicación.
     if let Err(e) = &result {

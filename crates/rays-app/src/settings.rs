@@ -68,6 +68,7 @@ pub enum Action {
     DefaultFolder,
     OpenProfiles,
     OpenData,
+    Startup(bool),
 }
 
 impl Settings {
@@ -128,7 +129,7 @@ impl Settings {
     }
 
     /// Página de ajustes. Los cambios se ven al momento.
-    pub fn show(&mut self, ui: &mut Ui, area: Rect, colors: [Color32; 2], profiles_dir: &Path) -> Option<Action> {
+    pub fn show(&mut self, ui: &mut Ui, area: Rect, colors: [Color32; 2], profiles_dir: &Path, startup: bool) -> Option<Action> {
         let mut action = None;
         let paint = ui.painter();
         paint.text(pos2(area.left(), area.top() + 16.0), Align2::LEFT_CENTER, "Ajustes", theme::semibold(27.0), TEXT);
@@ -178,8 +179,9 @@ impl Settings {
                         });
                     }
                 });
-                card(ui, "Interfaz", 34.0, |ui, rect| {
-                    inside(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+                card(ui, "Interfaz", if cfg!(windows) { 74.0 } else { 34.0 }, |ui, rect| {
+                    let line = |n: f32| Rect::from_min_size(rect.min + vec2(0.0, n * 42.0), vec2(rect.width(), 32.0));
+                    inside(ui, line(0.0), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new("Tamaño").font(theme::regular(12.5)).color(TEXT_2));
                         let closest =
                             |z: f32| (0..ZOOMS.len()).min_by(|a, b| (ZOOMS[*a] - z).abs().total_cmp(&(ZOOMS[*b] - z).abs()));
@@ -190,12 +192,21 @@ impl Settings {
                         ui.add_space(28.0);
                         switch(ui, &mut self.reduce_motion, "Reducir movimiento", colors[0]);
                         ui.label(RichText::new("Reducir movimiento").font(theme::regular(12.5)).color(TEXT_2));
-                        if cfg!(windows) {
-                            ui.add_space(20.0);
+                    });
+                    if cfg!(windows) {
+                        inside(ui, line(1.0), Layout::left_to_right(Align::Center), |ui| {
+                            let mut on = startup;
+                            if switch(ui, &mut on, "Iniciar con Windows", colors[0]).changed() {
+                                action = Some(Action::Startup(on));
+                            }
+                            let help = "Empieza escondida en la bandeja, lista para tus perfiles automáticos";
+                            ui.label(RichText::new("Iniciar con Windows").font(theme::regular(12.5)).color(TEXT_2))
+                                .on_hover_text(help);
+                            ui.add_space(28.0);
                             switch(ui, &mut self.to_tray, "Seguir en la bandeja al cerrar", colors[0]);
                             ui.label(RichText::new("Seguir en la bandeja al cerrar").font(theme::regular(12.5)).color(TEXT_2));
-                        }
-                    });
+                        });
+                    }
                 });
                 card(ui, "Carpeta de perfiles", 62.0, |ui, rect| {
                     let line = Rect::from_min_size(rect.min, vec2(rect.width(), 20.0));

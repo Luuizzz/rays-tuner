@@ -16,6 +16,7 @@ use crate::files::{Done, Files, reveal};
 use crate::motion::{SNAPPY, SOFT, Spring, smoothstep};
 use crate::rules::Rule;
 use crate::settings::{Action, Settings};
+use crate::startup;
 use crate::store::{Library, Store, file_stem};
 use crate::theme::{self, DANGER, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
 use crate::tray::{Ask, Tray};
@@ -178,6 +179,25 @@ pub struct RaysApp {
     /// Escondida en la bandeja.
     hidden: bool,
     quitting: bool,
+    /// Arranca con Windows.
+    startup: bool,
+    /// Empezó en la bandeja y aún no se ha mostrado.
+    cloaked: bool,
+}
+
+fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = match name.rsplit_once(' ') {
+        Some((base, n)) if n.parse::<u16>().is_ok() && !base.is_empty() && base != "FPS" => base,
+        _ => name,
+    };
+    let next = |n: usize| if base.starts_with("FPS ") { format!("{base} ({n})") } else { format!("{base} {n}") };
+    let mut found = name.to_owned();
+    let mut n = 2;
+    while taken(&found) {
+        found = next(n);
+        n += 1;
+    }
+    found
 }
 
 /// Un perfil que solo cambió de nombre entre dos versiones de la lista.
@@ -192,9 +212,13 @@ fn renamed(before: &[Profile], after: &[Profile]) -> Option<(String, String)> {
 }
 
 impl RaysApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, simulate: bool, dir: PathBuf, settings: Settings) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, simulate: bool, hidden: bool, dir: PathBuf, settings: Settings) -> Self {
         theme::install(&cc.egui_ctx);
         window::round_corners(cc);
+        if hidden {
+            window::cloak(cc, true);
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut store = Store::new(dir, settings.profiles_dir.clone());
         let (library, warning) = store.load();
@@ -229,8 +253,10 @@ impl RaysApp {
             playing: None,
             held: None,
             failed: None,
-            hidden: false,
+            hidden,
             quitting: false,
+            startup: startup::is_on(),
+            cloaked: hidden,
             settings,
             page: Page::Sound,
             settings_changed: None,
@@ -278,19 +304,16 @@ impl RaysApp {
 
     fn add(&mut self, ctx: &Context, mut profile: Profile) {
         self.remember();
-        // «Graves 2» duplicado da «Graves 3», no «Graves 2 2».
-        let base = match profile.name.rsplit_once(' ') {
-            Some((base, n)) if n.parse::<u16>().is_ok() && !base.is_empty() => base.to_owned(),
-            _ => profile.name.clone(),
-        };
-        let mut n = 2;
-        while self.library.profiles.iter().any(|p| p.name == profile.name) {
-            profile.name = format!("{base} {n}");
-            n += 1;
-        }
+        profile.name = self.free_name(&profile.name);
         self.library.profiles.push(profile);
         self.select(ctx, Some(self.library.profiles.len() - 1));
         self.library.sort();
+    }
+
+    /// Un nombre que aún no se use. «Graves 2» repetido da «Graves 3», y «FPS 1» da «FPS 1 (2)»,
+    /// porque «FPS 2» es otro preset.
+    fn free_name(&self, name: &str) -> String {
+        free_name(name, |name| self.library.profiles.iter().any(|p| file_stem(&p.name).eq_ignore_ascii_case(&file_stem(name))))
     }
 
     /// Aplica una edición. Un arrastre completo cuenta como un solo paso de deshacer.
@@ -349,8 +372,15 @@ impl RaysApp {
 
     fn save_device_as(&mut self, ctx: &Context) {
         if self.snapshot().is_some_and(|s| s.copy_blocker().is_none()) {
-            self.save_as(ctx, Profile { name: "Mi preset".into(), ..self.current() });
+            let mut profile = self.current();
+            profile.name = self.free_name(&profile.name);
+            self.save_as(ctx, profile);
         }
+    }
+
+    /// Perfil que suena igual que lo guardado en los auriculares.
+    fn twin(&self) -> Option<&Profile> {
+        self.library.profiles.iter().find(|p| self.is_saved(p))
     }
 
     /// Suena la vista previa del perfil, comprobada y con respaldo.
@@ -398,6 +428,7 @@ impl RaysApp {
 
     fn toggle(&mut self, page: Page) {
         self.page = if self.page == page { Page::Sound } else { page };
+        self.startup = startup::is_on();
     }
 
     fn save_now(&mut self, ctx: &Context) {
@@ -428,6 +459,13 @@ impl RaysApp {
             Action::DefaultFolder => return self.change_folder(ctx, None),
             Action::OpenProfiles => reveal(&self.store.profiles_dir()),
             Action::OpenData => reveal(self.store.dir()),
+            Action::Startup(on) => {
+                if let Err(e) = startup::set(on) {
+                    self.say(ctx, format!("No pude cambiar el inicio con Windows: {e}"), DANGER);
+                }
+                self.startup = startup::is_on();
+                return;
+            }
         };
         if let Err(e) = shown {
             self.say(ctx, format!("No pude abrir la carpeta: {e}"), DANGER);
@@ -881,6 +919,13 @@ impl RaysApp {
                 let edit = TextEdit::singleline(&mut draft.name).font(theme::semibold(27.0)).frame(Frame::NONE).char_limit(60);
                 let response = ui.add(edit.margin(egui::Margin::ZERO).desired_width(title.width()).id(Id::unique("name")));
                 response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Nombre del perfil"));
+                if !response.has_focus() {
+                    let width = ui.painter().layout_no_wrap(draft.name.clone(), theme::semibold(27.0), TEXT).size().x;
+                    let at = pos2((title.left() + width + 20.0).min(title.right() - 10.0), response.rect.center().y);
+                    let ink = if response.hovered() { TEXT } else { TEXT_3 };
+                    ui.painter().text(at, Align2::CENTER_CENTER, icon::PENCIL, theme::icons(15.0), ink);
+                }
+                response.on_hover_text("Haz clic para cambiar el nombre");
             });
         }
 
@@ -899,6 +944,9 @@ impl RaysApp {
             let color = if n == BAND_COUNT { TEXT_2 } else { WARN };
             let text = match s.copy_blocker() {
                 Some(why) => format!("Preset {}: {why}", s.preset_name()),
+                None if self.twin().is_some() => {
+                    format!("{}, igual que tu perfil «{}»", s.preset_name(), self.twin().map_or("", |p| &p.name))
+                }
                 None => format!("{}. {n} de {BAND_COUNT} bandas comprobadas", s.preset_name()),
             };
             (text, color, format!("Recalculamos cada banda y la comparamos con la que guarda el DSP: {worst}"))
@@ -1242,7 +1290,11 @@ impl RaysApp {
 
 impl eframe::App for RaysApp {
     /// Todo lo que debe seguir funcionando con la ventana escondida.
-    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if self.cloaked && !self.hidden {
+            window::cloak(frame, false);
+            self.cloaked = false;
+        }
         self.receive(ctx);
         self.attend_tray(ctx);
         let focused = !self.hidden && ctx.input(|i| i.focused);
@@ -1317,7 +1369,7 @@ impl eframe::App for RaysApp {
                 page.show(ui, main, &mut self.settings.auto);
                 None
             } else {
-                self.settings.show(ui, main, colors, &self.store.profiles_dir())
+                self.settings.show(ui, main, colors, &self.store.profiles_dir(), self.startup)
             };
             if let Some(action) = action {
                 self.act(ctx, action);
@@ -1397,6 +1449,15 @@ impl eframe::App for RaysApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_names_do_not_collide_with_other_presets() {
+        let used = ["FPS 1", "Graves", "Graves 2", "Mi preset"];
+        let free = |name| free_name(name, |n| used.contains(&n));
+        assert_eq!(free("FPS 1"), "FPS 1 (2)");
+        assert_eq!(free("FPS 2"), "FPS 2");
+        assert_eq!((free("Graves 2"), free("Mi preset")), ("Graves 3".into(), "Mi preset 2".into()));
+    }
 
     #[test]
     fn only_a_pure_rename_is_followed() {

@@ -40,10 +40,10 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
         DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON,
-        LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem, TPM_BOTTOMALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW, WS_EX_TOOLWINDOW,
+        KillTimer, LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
+        TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_DESTROY,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
     };
     use windows_sys::core::{PCWSTR, w};
 
@@ -54,6 +54,7 @@ mod imp {
     const UPDATE: u32 = WM_APP + 2;
     const NOTIFY: u32 = WM_APP + 3;
     const SHOW: u32 = WM_APP + 4;
+    const RETRY: usize = 1;
     const OPEN: usize = 1;
     const AUTO: usize = 2;
     const QUIT: usize = 3;
@@ -120,6 +121,9 @@ mod imp {
                 Shell_NotifyIconW(NIM_ADD, &data) != 0
             };
             l.shared.shown.store(added, Ordering::Relaxed);
+            // Al iniciar con Windows la barra de tareas puede no estar lista.
+            // SAFETY: temporizador de la ventana de este hilo.
+            unsafe { if added { KillTimer(window, RETRY) } else { SetTimer(window, RETRY, 2000, None) as i32 } };
         });
     }
 
@@ -182,6 +186,7 @@ mod imp {
                 _ => {}
             },
             SHOW => ask(Ask::Open),
+            WM_TIMER => put_icon(window),
             UPDATE => update(window, false),
             NOTIFY => update(window, true),
             // SAFETY: la ventana es de este hilo.

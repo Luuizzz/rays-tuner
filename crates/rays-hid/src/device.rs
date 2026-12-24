@@ -7,6 +7,7 @@ use crate::protocol::{self, BANDS, CUSTOM_PRESET, RawBand, Read};
 
 const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 const ATTEMPTS: usize = 3;
+const LAST_FACTORY_PRESET: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -77,6 +78,10 @@ impl Snapshot {
         }
     }
 
+    pub fn has_factory_preset(&self) -> bool {
+        self.preset <= LAST_FACTORY_PRESET
+    }
+
     /// La web oficial solo activa el pre-gain a partir del firmware 0.2.
     pub fn supports_pre_gain(&self) -> bool {
         self.firmware.as_deref().is_some_and(|v| protocol::firmware_at_least(v, [0, 2]))
@@ -95,8 +100,9 @@ impl Snapshot {
 
     /// Motivo por el que lo leído no se puede copiar a un perfil sin cambiar el sonido.
     pub fn copy_blocker(&self) -> Option<&'static str> {
-        if self.preset != CUSTOM_PRESET {
-            return Some("solo puedo copiar el PEQ personalizado");
+        // Con un preset de fábrica activo, los Rays entregan las bandas de ese preset, igual que en la web.
+        if !self.has_factory_preset() && self.preset != CUSTOM_PRESET {
+            return Some("no conozco este preset");
         }
         let profile = self.profile();
         let same = |(i, raw): (usize, &RawBand)| RawBand::encode(i, &profile.bands[i]).is_ok_and(|ours| ours.sounds_like(raw));
@@ -114,7 +120,7 @@ impl Snapshot {
     }
 
     pub fn profile(&self) -> Profile {
-        let mut profile = Profile::flat("Mis Rays");
+        let mut profile = Profile::flat(if self.has_factory_preset() { self.preset_name() } else { "Mi preset" });
         for (slot, raw) in profile.bands.iter_mut().zip(&self.bands) {
             match raw.band() {
                 Some(band) => *slot = band,
@@ -203,7 +209,9 @@ mod tests {
         assert_eq!(snap.copy_blocker(), None);
         assert_eq!(snap.profile().bands[4].gain, -17.5);
         assert!(Snapshot { pre_gain: Some(-60.0), ..snap.clone() }.copy_blocker().is_some());
-        assert!(Snapshot { preset: 3, ..snap }.copy_blocker().is_some());
+        assert!(Snapshot { preset: 6, ..snap.clone() }.copy_blocker().is_some());
+        let factory = Snapshot { preset: 3, ..snap };
+        assert_eq!((factory.copy_blocker(), factory.profile().name.as_str()), (None, "FPS 1"));
     }
 
     #[test]

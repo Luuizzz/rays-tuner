@@ -24,7 +24,9 @@ Abre `rays-tuner.exe` con los Rays conectados por USB-C. Para probarlo sin ellos
 
 1. Aplica en la web oficial el preset que te guste.
 2. Vuelve a Rays Tuner. Detecta el cambio y lo muestra en «Mis Rays».
-3. Pulsa «Guardar como perfil» y ponle nombre. El explorador ya se abre en la carpeta de perfiles.
+3. Pulsa «Guardar como perfil». Si es un preset de Moondrop, como FPS 1, ya propone su nombre. El explorador se abre en la carpeta de perfiles.
+
+Si lo que tienen los Rays ya está entre tus perfiles, la app te dice en cuál. Para cambiar el nombre de un perfil, haz clic en su título.
 
 ### Comparar y personalizar
 
@@ -45,6 +47,8 @@ Para saber qué está abierto solo se consulta la lista pública de procesos y v
 ### Bandeja
 
 Cerrar la ventana la esconde junto al reloj. Para cerrar la app y volver a tu sonido guardado, clic derecho en el icono y «Salir». En «Ajustes» puedes hacer que la X cierre del todo.
+
+«Iniciar con Windows», también en «Ajustes», abre la app escondida en la bandeja. Usa la entrada de inicio de tu usuario, sin permisos de administrador.
 
 ### Dónde se guarda todo
 
