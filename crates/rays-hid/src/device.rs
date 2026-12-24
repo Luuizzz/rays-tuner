@@ -1,0 +1,176 @@
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use rays_core::{BAND_COUNT, FilterKind, Profile};
+
+use crate::protocol::{self, BANDS, RawBand, Read};
+
+const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
+const ATTEMPTS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// El dispositivo ya no responde o se desconectó.
+    Io(String),
+    /// Contesta, pero no como esperamos de unos Rays.
+    Protocol(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "Error de USB: {e}"),
+            Self::Protocol(what) => write!(f, "Respuesta inesperada: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub trait Transport {
+    fn send(&mut self, frame: &[u8]) -> Result<(), Error>;
+    /// Devuelve 0 si no llega nada dentro del plazo.
+    fn receive(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error>;
+}
+
+/// Todo lo leído del dispositivo en un momento dado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snapshot {
+    pub firmware: Option<String>,
+    pub preset: u8,
+    pub pre_gain: Option<f32>,
+    pub global_gain: Option<f32>,
+    pub bands: [RawBand; BAND_COUNT],
+}
+
+impl Snapshot {
+    pub fn preset_name(&self) -> &'static str {
+        match self.preset {
+            0 => "Default",
+            1 => "Juegos musicales",
+            2 => "Juegos 3A",
+            3 => "FPS 1",
+            4 => "FPS 2",
+            7 => "PEQ personalizado",
+            _ => "Desconocido",
+        }
+    }
+
+    /// La web oficial solo activa el pre-gain a partir del firmware 0.2.
+    pub fn supports_pre_gain(&self) -> bool {
+        self.firmware.as_deref().is_some_and(|v| protocol::firmware_at_least(v, [0, 2]))
+    }
+
+    pub fn verified_bands(&self) -> usize {
+        self.bands.iter().filter(|b| b.matches_our_math()).count()
+    }
+
+    pub fn profile(&self) -> Profile {
+        let mut profile = Profile::flat("Mis Rays");
+        for (slot, raw) in profile.bands.iter_mut().zip(&self.bands) {
+            match raw.band() {
+                Some(band) => *slot = band,
+                None => slot.kind = FilterKind::Off,
+            }
+        }
+        profile.auto_pre_gain = false;
+        profile.pre_gain = self.pre_gain.unwrap_or(0.0);
+        profile.sanitized()
+    }
+
+    /// Copia legible con los bytes originales, para poder restaurarlos tal cual.
+    pub fn backup_json(&self) -> String {
+        let bands: Vec<_> = self
+            .bands
+            .iter()
+            .map(|raw| serde_json::json!({ "raw": raw.hex(), "decoded": raw.band(), "verified": raw.matches_our_math() }))
+            .collect();
+        let doc = serde_json::json!({
+            "format": 1,
+            "device": { "vendor_id": protocol::VENDOR_ID, "product_id": protocol::PRODUCT_ID, "firmware": self.firmware },
+            "preset": self.preset,
+            "pre_gain_db": self.pre_gain,
+            "global_gain_db": self.global_gain,
+            "bands": bands,
+        });
+        format!("{doc:#}\n")
+    }
+}
+
+fn query(io: &mut dyn Transport, read: Read) -> Result<Option<Vec<u8>>, Error> {
+    let mut buf = [0; 256];
+    for _ in 0..ATTEMPTS {
+        for _ in 0..32 {
+            if io.receive(&mut buf, Duration::ZERO)? == 0 {
+                break;
+            }
+        }
+        io.send(&read.frame())?;
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let n = io.receive(&mut buf, left)?;
+            if let Some(payload) = read.payload(&buf[..n]) {
+                return Ok(Some(payload.to_vec()));
+            }
+            if n == 0 || left.is_zero() {
+                break;
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn read_snapshot(io: &mut dyn Transport) -> Result<Snapshot, Error> {
+    let preset = query(io, Read::ActivePreset)?.ok_or(Error::Protocol("no indica el preset activo"))?[0];
+    let firmware = query(io, Read::Firmware)?.and_then(|p| protocol::decode_firmware(&p));
+    let mut bands = [RawBand([0; protocol::RAW_BAND_LEN]); BAND_COUNT];
+    for index in BANDS {
+        let payload = query(io, Read::Band(index))?.ok_or(Error::Protocol("falta una banda del ecualizador"))?;
+        bands[usize::from(index)].0.copy_from_slice(&payload);
+    }
+    let mut gain = |read| query(io, read).map(|p| p.map(|p| protocol::decode_gain(&p)));
+    Ok(Snapshot { firmware, preset, pre_gain: gain(Read::PreGain)?, global_gain: gain(Read::GlobalGain)?, bands })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SimDevice;
+
+    #[test]
+    fn reads_everything_from_the_simulated_device() {
+        let snap = read_snapshot(&mut SimDevice::default()).unwrap();
+        assert_eq!((snap.firmware.as_deref(), snap.preset), (Some("0.6"), 7));
+        assert_eq!(snap.verified_bands(), BAND_COUNT);
+        assert!(snap.supports_pre_gain());
+        assert_eq!(snap.profile().bands, SimDevice::default().profile.bands.map(|b| b.quantized()));
+    }
+
+    #[test]
+    fn survives_lost_replies_and_noise() {
+        let mut sim = SimDevice { drop_every: 3, noise: true, ..SimDevice::default() };
+        assert_eq!(read_snapshot(&mut sim).unwrap(), read_snapshot(&mut SimDevice::default()).unwrap());
+    }
+
+    #[test]
+    fn a_silent_device_is_an_error() {
+        let mut sim = SimDevice { drop_every: 1, ..SimDevice::default() };
+        assert!(matches!(read_snapshot(&mut sim), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn detects_coefficients_that_do_not_match() {
+        let mut snap = read_snapshot(&mut SimDevice::default()).unwrap();
+        snap.bands[2].0[4] ^= 0x40;
+        assert_eq!(snap.verified_bands(), BAND_COUNT - 1);
+    }
+
+    #[test]
+    fn backup_keeps_the_original_bytes() {
+        let snap = read_snapshot(&mut SimDevice::default()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&snap.backup_json()).unwrap();
+        assert_eq!(doc["bands"][3]["raw"], snap.bands[3].hex());
+        assert_eq!(doc["preset"], 7);
+    }
+}
