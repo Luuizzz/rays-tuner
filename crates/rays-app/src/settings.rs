@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::lang::{Language, t};
 use crate::rules::Auto;
 use crate::store::replace;
 use crate::theme::{self, TEXT, TEXT_2, TEXT_3, icon, mix, white};
@@ -20,6 +21,7 @@ const PAD: f32 = 20.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub language: Language,
     /// Tono principal en grados. `None` lo deduce del sonido del perfil.
     pub hue: Option<f32>,
     /// Tono secundario del fondo. `None` lo deduce del principal.
@@ -45,6 +47,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             hue: None,
             second_hue: None,
             vividness: 0.58,
@@ -132,12 +135,12 @@ impl Settings {
     pub fn show(&mut self, ui: &mut Ui, area: Rect, colors: [Color32; 2], profiles_dir: &Path, startup: bool) -> Option<Action> {
         let mut action = None;
         let paint = ui.painter();
-        paint.text(pos2(area.left(), area.top() + 16.0), Align2::LEFT_CENTER, "Ajustes", theme::semibold(27.0), TEXT);
-        let note = "Solo cambian la app. Nada de esto se envía a tus Rays";
+        paint.text(pos2(area.left(), area.top() + 16.0), Align2::LEFT_CENTER, t!("Ajustes"), theme::semibold(27.0), TEXT);
+        let note = t!("Solo cambian la app. Nada de esto se envía a tus Rays");
         paint.text(pos2(area.left(), area.top() + 51.0), Align2::LEFT_CENTER, note, theme::regular(13.0), TEXT_2);
         let corner = Rect::from_min_max(pos2(area.right() - 220.0, area.top()), pos2(area.right(), area.top() + 36.0));
         inside(ui, corner, Layout::right_to_left(Align::Center), |ui| {
-            if text_button(ui, icon::RESET, "Restablecer aspecto").clicked() {
+            if text_button(ui, icon::RESET, t!("Restablecer aspecto")).clicked() {
                 self.reset_look();
             }
         });
@@ -148,20 +151,20 @@ impl Settings {
                 ui.spacing_mut().item_spacing.y = 14.0;
                 card(ui, "Color", 128.0, |ui, rect| {
                     let [left, right] = split(rect, 36.0);
-                    hue_picker(ui, left, "Principal", "según el sonido del perfil", &mut self.hue, colors[0]);
-                    hue_picker(ui, right, "Secundario", "según el principal", &mut self.second_hue, colors[1]);
+                    hue_picker(ui, left, t!("Principal"), t!("según el sonido del perfil"), &mut self.hue, colors[0]);
+                    hue_picker(ui, right, t!("Secundario"), t!("según el principal"), &mut self.second_hue, colors[1]);
                 });
-                card(ui, "Degradado", 56.0, |ui, rect| {
+                card(ui, t!("Degradado"), 56.0, |ui, rect| {
                     let sliders: [(&str, &mut f32, f32); 4] = [
-                        ("Intensidad", &mut self.glow, 1.5),
-                        ("Viveza", &mut self.vividness, 0.9),
-                        ("Luz de fondo", &mut self.light, 2.0),
-                        ("Movimiento", &mut self.speed, 3.0),
+                        (t!("Intensidad"), &mut self.glow, 1.5),
+                        (t!("Viveza"), &mut self.vividness, 0.9),
+                        (t!("Luz de fondo"), &mut self.light, 2.0),
+                        (t!("Movimiento"), &mut self.speed, 3.0),
                     ];
                     let gap = 26.0;
                     let width = (rect.width() - gap * 3.0) / 4.0;
                     for (i, (label, value, max)) in sliders.into_iter().enumerate() {
-                        let still = label == "Movimiento" && self.reduce_motion;
+                        let still = label == t!("Movimiento") && self.reduce_motion;
                         let at = Rect::from_min_size(rect.min + vec2(i as f32 * (width + gap), 0.0), vec2(width, 52.0));
                         inside(ui, at, Layout::top_down(Align::Min), |ui| {
                             let knob = Knob {
@@ -179,36 +182,45 @@ impl Settings {
                         });
                     }
                 });
-                card(ui, "Interfaz", if cfg!(windows) { 74.0 } else { 34.0 }, |ui, rect| {
+                card(ui, t!("Interfaz"), if cfg!(windows) { 116.0 } else { 74.0 }, |ui, rect| {
                     let line = |n: f32| Rect::from_min_size(rect.min + vec2(0.0, n * 42.0), vec2(rect.width(), 32.0));
                     inside(ui, line(0.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.label(RichText::new("Tamaño").font(theme::regular(12.5)).color(TEXT_2));
+                        ui.label(RichText::new(t!("Tamaño")).font(theme::regular(12.5)).color(TEXT_2));
                         let closest =
                             |z: f32| (0..ZOOMS.len()).min_by(|a, b| (ZOOMS[*a] - z).abs().total_cmp(&(ZOOMS[*b] - z).abs()));
                         let mut at = closest(self.zoom).unwrap_or(1);
-                        if segmented(ui, "Tamaño", &["90 %", "100 %", "110 %", "125 %"], &mut at) {
+                        if segmented(ui, t!("Tamaño"), &["90 %", "100 %", "110 %", "125 %"], &mut at) {
                             self.zoom = ZOOMS[at];
                         }
                         ui.add_space(28.0);
-                        switch(ui, &mut self.reduce_motion, "Reducir movimiento", colors[0]);
-                        ui.label(RichText::new("Reducir movimiento").font(theme::regular(12.5)).color(TEXT_2));
+                        switch(ui, &mut self.reduce_motion, t!("Reducir movimiento"), colors[0]);
+                        ui.label(RichText::new(t!("Reducir movimiento")).font(theme::regular(12.5)).color(TEXT_2));
+                    });
+                    inside(ui, line(1.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new(t!("Idioma")).font(theme::regular(12.5)).color(TEXT_2));
+                        let mut at = usize::from(self.language == Language::English);
+                        if segmented(ui, t!("Idioma"), &["Español", "English"], &mut at) {
+                            self.language = [Language::Spanish, Language::English][at];
+                        }
                     });
                     if cfg!(windows) {
-                        inside(ui, line(1.0), Layout::left_to_right(Align::Center), |ui| {
+                        inside(ui, line(2.0), Layout::left_to_right(Align::Center), |ui| {
                             let mut on = startup;
-                            if switch(ui, &mut on, "Iniciar con Windows", colors[0]).changed() {
+                            if switch(ui, &mut on, t!("Iniciar con Windows"), colors[0]).changed() {
                                 action = Some(Action::Startup(on));
                             }
-                            let help = "Empieza escondida en la bandeja, lista para tus perfiles automáticos";
-                            ui.label(RichText::new("Iniciar con Windows").font(theme::regular(12.5)).color(TEXT_2))
+                            let help = t!("Empieza escondida en la bandeja, lista para tus perfiles automáticos");
+                            ui.label(RichText::new(t!("Iniciar con Windows")).font(theme::regular(12.5)).color(TEXT_2))
                                 .on_hover_text(help);
                             ui.add_space(28.0);
-                            switch(ui, &mut self.to_tray, "Seguir en la bandeja al cerrar", colors[0]);
-                            ui.label(RichText::new("Seguir en la bandeja al cerrar").font(theme::regular(12.5)).color(TEXT_2));
+                            switch(ui, &mut self.to_tray, t!("Seguir en la bandeja al cerrar"), colors[0]);
+                            ui.label(
+                                RichText::new(t!("Seguir en la bandeja al cerrar")).font(theme::regular(12.5)).color(TEXT_2),
+                            );
                         });
                     }
                 });
-                card(ui, "Carpeta de perfiles", 62.0, |ui, rect| {
+                card(ui, t!("Carpeta de perfiles"), 62.0, |ui, rect| {
                     let line = Rect::from_min_size(rect.min, vec2(rect.width(), 20.0));
                     inside(ui, line, Layout::top_down(Align::Min), |ui| {
                         let path = profiles_dir.display().to_string();
@@ -217,30 +229,30 @@ impl Settings {
                     });
                     let buttons = Rect::from_min_max(rect.min + vec2(0.0, 30.0), rect.max);
                     inside(ui, buttons, Layout::left_to_right(Align::Center), |ui| {
-                        if text_button(ui, icon::FOLDER, "Cambiar").clicked() {
+                        if text_button(ui, icon::FOLDER, t!("Cambiar")).clicked() {
                             action = Some(Action::PickFolder);
                         }
-                        if text_button(ui, icon::FOLDER_OPEN, "Abrir").clicked() {
+                        if text_button(ui, icon::FOLDER_OPEN, t!("Abrir")).clicked() {
                             action = Some(Action::OpenProfiles);
                         }
-                        if self.profiles_dir.is_some() && text_button(ui, icon::RESET, "Usar la de la app").clicked() {
+                        if self.profiles_dir.is_some() && text_button(ui, icon::RESET, t!("Usar la de la app")).clicked() {
                             action = Some(Action::DefaultFolder);
                         }
-                        if text_button(ui, icon::SAVE, "Respaldos y datos").clicked() {
+                        if text_button(ui, icon::SAVE, t!("Respaldos y datos")).clicked() {
                             action = Some(Action::OpenData);
                         }
                     });
                 });
-                card(ui, "Atajos", 40.0, |ui, rect| {
+                card(ui, t!("Atajos"), 40.0, |ui, rect| {
                     let keys = [
-                        ("Ctrl+S", "Guardar"),
-                        ("Ctrl+B", "Comparar"),
-                        ("Ctrl+N", "Nuevo perfil"),
-                        ("Ctrl+D", "Duplicar"),
-                        ("Ctrl+Z", "Deshacer"),
-                        ("Ctrl+Y", "Rehacer"),
-                        ("Ctrl+,", "Ajustes"),
-                        ("Doble clic", "Punto a 0 dB"),
+                        ("Ctrl+S", t!("Guardar")),
+                        ("Ctrl+B", t!("Comparar")),
+                        ("Ctrl+N", t!("Nuevo perfil")),
+                        ("Ctrl+D", t!("Duplicar")),
+                        ("Ctrl+Z", t!("Deshacer")),
+                        ("Ctrl+Y", t!("Rehacer")),
+                        ("Ctrl+,", t!("Ajustes")),
+                        (t!("Doble clic"), t!("Punto a 0 dB")),
                     ];
                     for (i, (key, what)) in keys.into_iter().enumerate() {
                         let (column, line) = ((i / 2) as f32, (i % 2) as f32);
@@ -290,7 +302,7 @@ fn hue_picker(ui: &mut Ui, rect: Rect, name: &'static str, auto: &str, hue: &mut
         let ink = mix(TEXT_2, theme::BASE, chosen);
         ui.painter().text(chip.center(), Align2::CENTER_CENTER, "Auto", theme::medium(12.0), ink);
         focus_ring(ui, &response, chip, 13.0);
-        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, hue.is_none(), format!("{name} automático")));
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, hue.is_none(), t!("{} automático", name)));
         if response.clicked() {
             *hue = None;
         }
@@ -303,7 +315,9 @@ fn hue_picker(ui: &mut Ui, rect: Rect, name: &'static str, auto: &str, hue: &mut
                 ui.painter().circle_stroke(at.center(), 12.5, Stroke::new(1.5, white(0.85)));
             }
             focus_ring(ui, &response, at, 13.0);
-            response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, selected, format!("{name}, tono {value:.0}")));
+            response.widget_info(|| {
+                WidgetInfo::selected(Role::RadioButton, true, selected, t!("{}, tono {}", name, format_args!("{:.0}", value)))
+            });
             if response.clicked() {
                 *hue = Some(value);
             }
@@ -314,7 +328,7 @@ fn hue_picker(ui: &mut Ui, rect: Rect, name: &'static str, auto: &str, hue: &mut
         let mut value = hue.unwrap_or_else(|| theme::hue_of(current));
         let shown = value;
         let knob = Knob {
-            label: if name == "Principal" { "Tono principal" } else { "Tono secundario" },
+            label: if name == t!("Principal") { t!("Tono principal") } else { t!("Tono secundario") },
             range: 0.0..=359.0,
             log: false,
             bipolar: false,

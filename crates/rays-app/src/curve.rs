@@ -4,6 +4,7 @@ use eframe::egui::{
 };
 use rays_core::{BAND_COUNT, Biquad, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_GAIN, MIN_Q, Profile};
 
+use crate::lang::t;
 use crate::theme::{self, DANGER, TEXT, TEXT_3, alpha, mix, white};
 use crate::widgets::{format_db, format_hz};
 
@@ -102,7 +103,7 @@ impl Curve<'_> {
         let shown = if active.is_some() { &*self.profile } else { self.shown };
 
         self.paint(ui, axes, shown, hovered, active);
-        response.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Curva del ecualizador"));
+        response.widget_info(|| WidgetInfo::labeled(Role::Slider, true, t!("Curva del ecualizador")));
         let cursor = if active.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab };
         if hovered.is_some() || active.is_some() { response.on_hover_cursor(cursor) } else { response }
     }
@@ -122,7 +123,7 @@ impl Curve<'_> {
             paint.text(pos2(x, plot.bottom() + 18.0), Align2::CENTER_CENTER, text, theme::regular(11.0), TEXT_3);
         }
 
-        let note = "0 dB = tus Rays sin ecualizar";
+        let note = t!("0 dB = tus Rays sin ecualizar");
         paint.text(plot.right_top(), Align2::RIGHT_TOP, note, theme::regular(11.0), TEXT_3);
 
         let filters: Vec<Biquad> = shown.bands.iter().map(|b| b.biquad()).collect();

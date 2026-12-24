@@ -6,6 +6,8 @@ use std::{fs, io};
 use rays_core::{Band, Profile};
 use serde::Deserialize;
 
+use crate::lang::t;
+
 /// Más grande que esto no es un perfil.
 pub const MAX_SIZE: u64 = 1024 * 1024;
 
@@ -36,10 +38,10 @@ impl Default for Library {
             p
         };
         let profiles = vec![
-            Profile::flat("Plano"),
-            example("Más graves", [(45.0, 5.0, 0.6), (220.0, -1.5, 0.9), (1250.0, 0.0, 1.0), (6500.0, 0.8, 1.0)]),
-            example("Voces claras", [(40.0, -1.5, 0.7), (240.0, -2.2, 0.8), (2100.0, 2.8, 0.9), (6500.0, 1.2, 1.2)]),
-            example("Más detalle", [(50.0, 1.0, 0.7), (300.0, -1.8, 0.9), (1250.0, 0.0, 1.0), (7600.0, 3.6, 0.8)]),
+            Profile::flat(t!("Plano")),
+            example(t!("Más graves"), [(45.0, 5.0, 0.6), (220.0, -1.5, 0.9), (1250.0, 0.0, 1.0), (6500.0, 0.8, 1.0)]),
+            example(t!("Voces claras"), [(40.0, -1.5, 0.7), (240.0, -2.2, 0.8), (2100.0, 2.8, 0.9), (6500.0, 1.2, 1.2)]),
+            example(t!("Más detalle"), [(50.0, 1.0, 0.7), (300.0, -1.8, 0.9), (1250.0, 0.0, 1.0), (7600.0, 3.6, 0.8)]),
         ];
         Self { selected: Some(0), profiles }
     }
@@ -111,7 +113,7 @@ impl Store {
             }
             Ok(Err(e)) => {
                 let _ = fs::rename(&old, self.dir.join(format!("perfiles-dañado-{}.json", stamp())));
-                warning = Some(format!("No pude leer tus perfiles anteriores ({e}). Aparté el archivo original"));
+                warning = Some(t!("No pude leer tus perfiles anteriores ({}). Aparté el archivo original", e));
             }
             Err(_) => {}
         }
@@ -122,11 +124,11 @@ impl Store {
                     found.extend(missing);
                     library.profiles = found;
                 }
-                Err(e) => warning = Some(format!("No pude leer la carpeta de perfiles: {e}")),
+                Err(e) => warning = Some(t!("No pude leer la carpeta de perfiles: {}", e)),
             }
             let unreadable = self.known.values().filter(|e| e.text.is_none()).count();
             if unreadable > 0 && warning.is_none() && self.folder.is_none() {
-                warning = Some(format!("{unreadable} archivos de la carpeta de perfiles no son perfiles válidos"));
+                warning = Some(t!("{} archivos de la carpeta de perfiles no son perfiles válidos", unreadable));
             }
         } else if !migrated {
             library = Library::default();
@@ -138,7 +140,7 @@ impl Store {
                 }
                 Ok(()) => {}
                 Err(e) => {
-                    warning = Some(format!("No pude crear la carpeta {}: {e}", dir.display()));
+                    warning = Some(t!("No pude crear la carpeta {}: {}", dir.display(), e));
                     if self.folder.is_some() && !migrated {
                         library.profiles.clear();
                     }

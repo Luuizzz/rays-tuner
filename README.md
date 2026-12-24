@@ -31,7 +31,7 @@ Si lo que tienen los Rays ya está entre tus perfiles, la app te dice en cuál. 
 ### Comparar y personalizar
 
 - El botón de la oreja (`Ctrl+B`) alterna entre tu perfil y el sonido sin ecualizar, con el mismo pre-gain.
-- En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz y la carpeta de perfiles. Nada de eso se envía a los auriculares.
+- En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz, el idioma (español o inglés) y la carpeta de perfiles. Nada de eso se envía a los auriculares.
 
 ### Perfiles automáticos
 
@@ -68,6 +68,8 @@ En `%APPDATA%\RaysTuner\data`. La app crea las carpetas si no existen.
 | `rays-core` | Filtros, formato Q2.30, límites del DSP y perfiles |
 | `rays-hid` | Protocolo USB, vista previa y guardado, dispositivo simulado e hilo de comunicación |
 | `rays-app` | Interfaz con `egui` |
+
+Los textos están en español en el código y la traducción al inglés en `crates/rays-app/assets/en.json`. Una prueba avisa si falta alguno.
 
 Un filtro que no cabe en el DSP se rechaza con un aviso. Nunca se recorta, porque eso cambiaría el sonido.
 

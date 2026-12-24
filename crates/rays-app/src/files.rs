@@ -6,6 +6,7 @@ use std::thread;
 use eframe::egui::Context;
 use rays_core::{Profile, export_autoeq, parse_autoeq};
 
+use crate::lang::{self, t};
 use crate::store::{MAX_SIZE, file_stem, replace};
 
 pub enum Done {
@@ -50,14 +51,15 @@ impl Files {
 
     pub fn pick(&self, ctx: &Context, dir: PathBuf) {
         self.run(ctx, move || {
-            let path = rfd::FileDialog::new().set_directory(dir).add_filter("AutoEQ o perfil", &["txt", "json"]).pick_file()?;
+            let path =
+                rfd::FileDialog::new().set_directory(dir).add_filter(t!("AutoEQ o perfil"), &["txt", "json"]).pick_file()?;
             Some(Done::Imported(import(&path)))
         });
     }
 
     pub fn pick_folder(&self, ctx: &Context, dir: PathBuf) {
         self.run(ctx, move || {
-            let dialog = rfd::FileDialog::new().set_title("Carpeta de perfiles").set_directory(dir);
+            let dialog = rfd::FileDialog::new().set_title(t!("Carpeta de perfiles")).set_directory(dir);
             dialog.pick_folder().map(Done::Folder)
         });
     }
@@ -70,10 +72,10 @@ impl Files {
     pub fn save(&self, ctx: &Context, profile: Profile, dir: PathBuf) {
         self.run(ctx, move || {
             let path = rfd::FileDialog::new()
-                .set_title("Guardar perfil")
+                .set_title(t!("Guardar perfil"))
                 .set_directory(dir)
-                .add_filter("Perfil de Rays Tuner", &["json"])
-                .add_filter("Texto de AutoEQ", &["txt"])
+                .add_filter(t!("Perfil de Rays Tuner"), &["json"])
+                .add_filter(t!("Texto de AutoEQ"), &["txt"])
                 .set_file_name(format!("{}.json", file_stem(&profile.name)))
                 .save_file()?;
             Some(Done::Exported(write(path, profile)))
@@ -106,15 +108,16 @@ fn extension(path: &Path) -> String {
 fn import(path: &Path) -> Result<Profile, String> {
     let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_SIZE {
-        return Err("El archivo es demasiado grande para ser un perfil".into());
+        return Err(t!("El archivo es demasiado grande para ser un perfil").into());
     }
-    let text = fs::read_to_string(path).map_err(|_| "El archivo no es de texto".to_string())?;
+    let text = fs::read_to_string(path).map_err(|_| t!("El archivo no es de texto").to_string())?;
     if extension(path) == "json" {
-        let profile: Profile = serde_json::from_str(&text).map_err(|_| "Ese JSON no es un perfil de Rays Tuner".to_string())?;
+        let profile: Profile =
+            serde_json::from_str(&text).map_err(|_| t!("Ese JSON no es un perfil de Rays Tuner").to_string())?;
         return Ok(profile.sanitized());
     }
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-    parse_autoeq(name.trim_end_matches(" ParametricEQ"), &text).map_err(|e| e.to_string())
+    parse_autoeq(name.trim_end_matches(" ParametricEQ"), &text).map_err(|e| lang::import_error(&e))
 }
 
 #[cfg(test)]

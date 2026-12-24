@@ -5,6 +5,7 @@ mod auto;
 mod backdrop;
 mod curve;
 mod files;
+mod lang;
 mod motion;
 mod rules;
 mod settings;
@@ -19,20 +20,23 @@ mod window;
 
 use eframe::egui::ViewportBuilder;
 
+use lang::t;
+
 fn main() -> eframe::Result {
+    let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
+    let dir = dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned());
+    let settings = settings::Settings::load(&dir);
+    lang::set(settings.language);
     match tray::instance() {
         tray::Instance::First => {}
         tray::Instance::Shown => return Ok(()),
         tray::Instance::Stuck => {
             let text =
-                "Rays Tuner ya está abierto, pero no responde. Ciérralo desde el Administrador de tareas y vuelve a abrirlo.";
+                t!("Rays Tuner ya está abierto, pero no responde. Ciérralo desde el Administrador de tareas y vuelve a abrirlo.");
             rfd::MessageDialog::new().set_title("Rays Tuner").set_description(text).show();
             return Ok(());
         }
     }
-    let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
-    let dir = dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned());
-    let settings = settings::Settings::load(&dir);
     startup::repair();
     let hidden = cfg!(windows) && std::env::args().any(|a| a == startup::HIDDEN);
     let simulate = std::env::args().any(|a| a == "--simulado");
@@ -54,7 +58,7 @@ fn main() -> eframe::Result {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
             .set_title("Rays Tuner")
-            .set_description(format!("No pude iniciar la interfaz gráfica.\n\n{e}"))
+            .set_description(t!("No pude iniciar la interfaz gráfica.\n\n{}", e))
             .show();
     }
     result

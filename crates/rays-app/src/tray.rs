@@ -48,6 +48,7 @@ mod imp {
     use windows_sys::core::{PCWSTR, w};
 
     use super::{Ask, Instance};
+    use crate::lang::t;
 
     const CLASS: PCWSTR = w!("RaysTunerTray");
     const FROM_ICON: u32 = WM_APP + 1;
@@ -155,10 +156,10 @@ mod imp {
         // SAFETY: el menú se crea y se destruye aquí. Los textos viven durante la llamada.
         let chosen = unsafe {
             let menu = CreatePopupMenu();
-            AppendMenuW(menu, MF_STRING, OPEN, w!("Abrir Rays Tuner"));
-            AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { 0 }, AUTO, w!("Perfiles automáticos"));
+            AppendMenuW(menu, MF_STRING, OPEN, wide(t!("Abrir Rays Tuner")).as_ptr());
+            AppendMenuW(menu, MF_STRING | if auto { MF_CHECKED } else { 0 }, AUTO, wide(t!("Perfiles automáticos")).as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, QUIT, w!("Salir"));
+            AppendMenuW(menu, MF_STRING, QUIT, wide(t!("Salir")).as_ptr());
             SetMenuDefaultItem(menu, OPEN as u32, 0);
             let mut at = POINT { x: 0, y: 0 };
             GetCursorPos(&mut at);
