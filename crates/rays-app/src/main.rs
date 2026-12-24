@@ -7,6 +7,7 @@ mod curve;
 mod files;
 mod lang;
 mod motion;
+mod response;
 mod rules;
 mod settings;
 mod startup;

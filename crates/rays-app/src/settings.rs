@@ -38,6 +38,12 @@ pub struct Settings {
     pub profiles_dir: Option<PathBuf>,
     /// Perfiles automáticos por app.
     pub auto: Auto,
+    /// La gráfica suma el ecualizador a la respuesta de los Rays.
+    pub real: bool,
+    /// Barra lateral estrecha, solo con iconos.
+    pub narrow: bool,
+    /// Lista de perfiles recogida.
+    pub folded: bool,
     /// Al cerrar la ventana, la app sigue en la bandeja.
     pub to_tray: bool,
     /// Ya se avisó de que la app sigue en la bandeja.
@@ -59,6 +65,9 @@ impl Default for Settings {
             window: [1120.0, 720.0],
             profiles_dir: None,
             auto: Auto::default(),
+            real: true,
+            narrow: false,
+            folded: false,
             to_tray: true,
             tray_noted: false,
         }
@@ -243,10 +252,11 @@ impl Settings {
                         }
                     });
                 });
-                card(ui, t!("Atajos"), 40.0, |ui, rect| {
+                card(ui, t!("Atajos"), 62.0, |ui, rect| {
                     let keys = [
                         ("Ctrl+S", t!("Guardar")),
-                        ("Ctrl+B", t!("Comparar")),
+                        ("Ctrl+B", t!("Cambiar la gráfica")),
+                        ("Ctrl+L", t!("Barra lateral")),
                         ("Ctrl+N", t!("Nuevo perfil")),
                         ("Ctrl+D", t!("Duplicar")),
                         ("Ctrl+Z", t!("Deshacer")),
@@ -255,8 +265,8 @@ impl Settings {
                         (t!("Doble clic"), t!("Punto a 0 dB")),
                     ];
                     for (i, (key, what)) in keys.into_iter().enumerate() {
-                        let (column, line) = ((i / 2) as f32, (i % 2) as f32);
-                        let at = rect.min + vec2(column * rect.width() / 4.0, 8.0 + line * 22.0);
+                        let (column, line) = ((i / 3) as f32, (i % 3) as f32);
+                        let at = rect.min + vec2(column * rect.width() / 3.0, 8.0 + line * 22.0);
                         let end = ui.painter().text(at, Align2::LEFT_CENTER, key, theme::medium(12.0), TEXT).right();
                         ui.painter().text(pos2(end + 8.0, at.y), Align2::LEFT_CENTER, what, theme::regular(12.0), TEXT_2);
                     }

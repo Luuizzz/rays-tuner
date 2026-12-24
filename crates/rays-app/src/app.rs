@@ -23,11 +23,12 @@ use crate::theme::{self, DANGER, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
 use crate::tray::{Ask, Tray};
 use crate::watch::Watcher;
 use crate::widgets::{
-    Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, primary_button, switch, text_button,
+    Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, primary_button, segmented, switch, text_button,
 };
 use crate::window::{self, TITLEBAR};
 
-const SIDEBAR: f32 = 236.0;
+/// Ancho de la barra lateral recogida y desplegada.
+const SIDEBAR: [f32; 2] = [64.0, 236.0];
 const MARGIN: f32 = 28.0;
 /// Con más perfiles que estos aparece el buscador.
 const SEARCH_FROM: usize = 7;
@@ -73,6 +74,12 @@ struct Motion {
     row: Spring,
     pill: Spring,
     toast: Spring,
+    /// Barra lateral: 0 recogida, 1 desplegada.
+    side: Spring,
+    /// Lista de perfiles: 0 recogida, 1 desplegada.
+    list: Spring,
+    /// Gráfica: 0 solo el ecualizador, 1 la respuesta de los Rays.
+    real: Spring,
 }
 
 impl Motion {
@@ -86,6 +93,9 @@ impl Motion {
             row: Spring::at(-1.0),
             pill: Spring::at(0.0),
             toast: Spring::at(0.0),
+            side: Spring::at(f32::from(!settings.narrow)),
+            list: Spring::at(f32::from(settings.narrow || !settings.folded)),
+            real: Spring::at(f32::from(settings.real)),
         }
     }
 
@@ -101,6 +111,9 @@ impl Motion {
             }
         }
         moving |= self.pre_gain.step(profile.effective_pre_gain(), dt, SNAPPY);
+        moving |= self.side.step(f32::from(!settings.narrow), dt, SNAPPY);
+        moving |= self.list.step(f32::from(settings.narrow || !settings.folded), dt, SNAPPY);
+        moving |= self.real.step(f32::from(settings.real), dt, SOFT);
         moving |= self.tilt.step(theme::tilt(profile), dt, SOFT / 2.0);
         let tilt = self.tilt.value;
         for (springs, color) in self.colors.iter_mut().zip([settings.accent(tilt), settings.second(tilt)]) {
@@ -109,6 +122,15 @@ impl Motion {
             }
         }
         moving
+    }
+
+    /// Opacidad de los textos de la barra lateral, que desaparecen antes de que falte sitio.
+    fn words(&self) -> f32 {
+        smoothstep(0.35, 0.95, self.side.value)
+    }
+
+    fn sidebar(&self) -> f32 {
+        SIDEBAR[0] + (SIDEBAR[1] - SIDEBAR[0]) * self.side.value
     }
 
     fn colors(&self) -> [Color32; 2] {
@@ -158,8 +180,6 @@ pub struct RaysApp {
     library: Library,
     undo: Vec<Library>,
     redo: Vec<Library>,
-    /// Suena sin ecualizar, para comparar.
-    comparing: bool,
     search: String,
     editing: bool,
     dirty_since: Option<f64>,
@@ -243,7 +263,6 @@ impl RaysApp {
             library,
             undo: Vec::new(),
             redo: Vec::new(),
-            comparing: false,
             search: String::new(),
             editing: false,
             dirty_since: None,
@@ -300,12 +319,13 @@ impl RaysApp {
 
     fn select(&mut self, ctx: &Context, selected: Option<usize>) {
         self.library.selected = selected;
-        (self.page, self.comparing) = (Page::Sound, false);
+        self.page = Page::Sound;
         self.touch(ctx);
     }
 
     fn add(&mut self, ctx: &Context, mut profile: Profile) {
         self.remember();
+        self.settings.folded = false;
         profile.name = self.free_name(&profile.name);
         self.library.profiles.push(profile);
         self.select(ctx, Some(self.library.profiles.len() - 1));
@@ -320,7 +340,6 @@ impl RaysApp {
 
     /// Aplica una edición. Un arrastre completo cuenta como un solo paso de deshacer.
     fn commit(&mut self, ctx: &Context, draft: Profile) {
-        self.comparing = false;
         match self.library.selected {
             Some(i) => {
                 if !self.editing {
@@ -387,7 +406,7 @@ impl RaysApp {
 
     /// Suena la vista previa del perfil, comprobada y con respaldo.
     fn ready_to_store(&self) -> bool {
-        let sound = self.output == Output::Previewing && self.check.problem.is_none() && !self.comparing;
+        let sound = self.output == Output::Previewing && self.check.problem.is_none();
         sound && self.backed_up && self.library.selected.is_some() && self.current().rejected().is_empty()
     }
 
@@ -413,8 +432,13 @@ impl RaysApp {
         if pressed(Modifiers::COMMAND, Key::D) {
             self.add(ctx, self.current());
         }
-        if pressed(Modifiers::COMMAND, Key::B) && self.can_write() {
-            self.comparing = !self.comparing;
+        if pressed(Modifiers::COMMAND, Key::B) {
+            self.settings.real = !self.settings.real;
+            self.settings_changed = Some(0.0);
+        }
+        if pressed(Modifiers::COMMAND, Key::L) {
+            self.settings.narrow = !self.settings.narrow;
+            self.settings_changed = Some(0.0);
         }
         if pressed(Modifiers::COMMAND, Key::Comma) {
             self.toggle(Page::Settings);
@@ -583,11 +607,6 @@ impl RaysApp {
 
     /// Lo que pide el usuario desde esta ventana. `None` si no está probando nada.
     fn manual(&self) -> Option<Profile> {
-        if self.comparing {
-            // Con el mismo pre-gain, para que solo cambie la ecualización y no el volumen.
-            let pre_gain = self.current().effective_pre_gain();
-            return Some(Profile { pre_gain, auto_pre_gain: false, ..Profile::flat("") });
-        }
         self.library.selected.map(|_| self.current())
     }
 
@@ -616,7 +635,6 @@ impl RaysApp {
                 if shown.is_some_and(|name| name != rule.profile) {
                     self.library.selected = None;
                 }
-                self.comparing = false;
                 if before.as_ref().map(|b| &b.app) != Some(&rule.app) {
                     // Por si la web cambió los auriculares desde la última lectura: eso es lo que hay que respetar.
                     self.worker.send(Command::Sync);
@@ -655,7 +673,6 @@ impl RaysApp {
         for event in events {
             match event {
                 Event::Link(link) => {
-                    self.comparing = false;
                     if let Link::Ready { snapshot, simulated } = &link {
                         self.adopt(ctx, snapshot, *simulated);
                         // Al conectar se muestra lo que suena de verdad.
@@ -687,7 +704,7 @@ impl RaysApp {
                     }
                     // Si hay un envío en camino, solo cambia aquello a lo que se volverá después.
                     if matches!(self.output, Output::Saved | Output::Previewing) {
-                        (self.library.selected, self.comparing) = (None, false);
+                        self.library.selected = None;
                         (self.output, self.sent) = (Output::Saved, None);
                         let what = match self.playing.take() {
                             Some(rule) => {
@@ -714,7 +731,6 @@ impl RaysApp {
                     self.say(ctx, t!("Guardado en la memoria de tus Rays"), OK);
                 }
                 Event::WriteFailed(e) => {
-                    self.comparing = false;
                     self.output = Output::Saved;
                     self.library.selected = None;
                     self.sent = None;
@@ -746,8 +762,20 @@ impl RaysApp {
         let paint = ui.painter().clone();
         paint.rect_filled(area, 0.0, Color32::from_black_alpha(64));
         paint.vline(area.right(), area.y_range(), Stroke::new(1.0, white(0.05)));
-        paint.text(area.min + vec2(28.0, 26.0), Align2::CENTER_CENTER, icon::HEADPHONES, theme::icons(17.0), TEXT);
-        paint.text(area.min + vec2(46.0, 26.0), Align2::LEFT_CENTER, "Rays Tuner", theme::semibold(15.0), TEXT);
+        let words = self.motion.words();
+        let logo = TEXT.gamma_multiply(words);
+        let inside = paint.with_clip_rect(area);
+        inside.text(area.min + vec2(28.0, 26.0), Align2::CENTER_CENTER, icon::HEADPHONES, theme::icons(17.0), logo);
+        inside.text(area.min + vec2(46.0, 26.0), Align2::LEFT_CENTER, "Rays Tuner", theme::semibold(15.0), logo);
+        let narrow = self.settings.narrow;
+        let button = Rect::from_center_size(pos2(area.right() - 32.0, area.top() + 26.0), vec2(32.0, 32.0));
+        ui.scope_builder(UiBuilder::new().max_rect(button), |ui| {
+            let label = if narrow { t!("Desplegar la barra (Ctrl+L)") } else { t!("Recoger la barra (Ctrl+L)") };
+            if icon_button(ui, icon::PANEL, label, true).clicked() {
+                self.settings.narrow = !narrow;
+                self.settings_changed = Some(0.0);
+            }
+        });
 
         let card = Rect::from_min_max(pos2(area.left() + 12.0, area.bottom() - 116.0), area.max - vec2(12.0, 12.0));
         let body = Rect::from_min_max(area.min + vec2(12.0, 62.0), pos2(area.right() - 12.0, card.top() - 92.0));
@@ -760,11 +788,13 @@ impl RaysApp {
             if !searching {
                 self.search.clear();
             }
-            let query = self.search.trim().to_lowercase();
+            let query = if narrow { String::new() } else { self.search.trim().to_lowercase() };
             let visible: Vec<usize> = (0..self.library.profiles.len())
                 .filter(|i| self.library.profiles[*i].name.to_lowercase().contains(&query))
                 .collect();
-            let list_top = if searching { 126.0 } else { 86.0 };
+            let (side, open) = (self.motion.side.value, self.motion.list.value);
+            let search_height = if searching { 40.0 * side * open } else { 0.0 };
+            let list_top = 86.0 + search_height;
             let position = self.library.selected.map(|i| visible.iter().position(|v| *v == i));
             let target = position.map_or(0.0, |at| list_top + at.unwrap_or(0) as f32 * 38.0);
 
@@ -772,7 +802,8 @@ impl RaysApp {
             if row(
                 ui,
                 t!("Mis Rays"),
-                icon::HEADPHONES,
+                Glyph::Icon(icon::HEADPHONES),
+                words,
                 device_accent,
                 self.page == Page::Sound && self.library.selected.is_none(),
                 self.device.is_some(),
@@ -781,40 +812,25 @@ impl RaysApp {
             }
             ui.add_space(12.0);
             let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-            ui.painter().text(
-                head.left_center() + vec2(10.0, 0.0),
-                Align2::LEFT_CENTER,
-                t!("Perfiles"),
-                theme::medium(12.0),
-                TEXT_3,
-            );
-            let tools = Rect::from_min_max(pos2(head.right() - 68.0, head.top()), head.max);
-            ui.scope_builder(UiBuilder::new().max_rect(tools).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, icon::IMPORT, t!("Importar AutoEQ o perfil"), true).clicked() {
-                    self.files.pick(ui.ctx(), self.store.profiles_dir());
-                }
-                if icon_button(ui, icon::PLUS, t!("Nuevo perfil"), true).clicked() {
-                    self.add(ui.ctx(), Profile::flat(t!("Nuevo perfil")));
-                }
-            });
+            let rule = white(0.10 * (1.0 - words));
+            ui.painter().hline(head.x_range().shrink(6.0), head.center().y, Stroke::new(1.0, rule));
+            if words > 0.0 {
+                self.list_header(ui, head, words);
+            }
             ui.add_space(2.0);
-            if searching {
-                let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-                ui.painter().rect_filled(field, 9.0, Color32::from_black_alpha(70));
-                let glass = field.left_center() + vec2(19.0, 0.0);
-                ui.painter().text(glass, Align2::CENTER_CENTER, icon::SEARCH, theme::icons(14.0), TEXT_3);
-                let inner = Rect::from_min_max(field.min + vec2(38.0, 7.0), field.max - vec2(8.0, 6.0));
-                let edit = TextEdit::singleline(&mut self.search).font(theme::regular(13.0)).frame(Frame::NONE);
-                let edit = edit.hint_text(t!("Buscar")).margin(egui::Margin::ZERO).desired_width(inner.width());
-                let response = ui.new_child(UiBuilder::new().max_rect(inner)).add(edit.id(Id::unique("search")));
-                response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, t!("Buscar perfil")));
-                ui.add_space(6.0);
+            if search_height > 4.0 {
+                let (space, _) = ui.allocate_exact_size(vec2(ui.available_width(), search_height - 2.0), Sense::hover());
+                self.search_field(ui, space, words * open);
             }
 
             let mut clicked = None;
             let mut scrolled = 0.0;
-            let list = ScrollArea::vertical().id_salt("perfiles").auto_shrink([false, false]).show(ui, |ui| {
+            let room = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), ui.available_height() * open));
+            let mut list_ui = ui.new_child(UiBuilder::new().max_rect(room));
+            list_ui.multiply_opacity(open);
+            list_ui.set_clip_rect(room.intersect(ui.clip_rect()));
+            let area = ScrollArea::vertical().id_salt("perfiles").auto_shrink([false, false]).min_scrolled_height(0.0);
+            let list = area.show(&mut list_ui, |ui| {
                 scrolled = ui.min_rect().top();
                 for i in visible {
                     let p = &self.library.profiles[i];
@@ -822,7 +838,8 @@ impl RaysApp {
                         if row(
                             ui,
                             &p.name,
-                            icon::PROFILE,
+                            Glyph::Profile,
+                            words,
                             Some(self.settings.accent(theme::tilt(p))),
                             self.page == Page::Sound && self.library.selected == Some(i),
                             true,
@@ -835,6 +852,10 @@ impl RaysApp {
             if clicked.is_some() {
                 self.select(ui.ctx(), clicked);
             }
+            if list.content_size.y > list.inner_rect.height() + 1.0 && open == 1.0 {
+                let edge = Stroke::new(1.0, white(0.08));
+                ui.painter().hline(body.x_range().shrink(6.0), body.bottom() + 4.0, edge);
+            }
 
             if self.motion.row.value < 0.0 {
                 self.motion.row.snap(target);
@@ -846,7 +867,8 @@ impl RaysApp {
             let marker = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 36.0));
             let limit = if self.library.selected.is_some() && !moving { list.inner_rect } else { body };
             let marker = marker.intersect(limit);
-            if marker.is_positive() && self.page == Page::Sound && position != Some(None) {
+            let hidden = self.library.selected.is_some() && open < 1.0;
+            if marker.is_positive() && !hidden && self.page == Page::Sound && position != Some(None) {
                 ui.painter().set(slot, egui::Shape::rect_filled(marker, 9.0, white(0.11)));
             }
         });
@@ -862,7 +884,7 @@ impl RaysApp {
                     let at = Rect::from_min_size(ui.cursor().min, vec2(bottom.width(), 36.0));
                     ui.painter().rect_filled(at, 9.0, white(0.11));
                 }
-                if row(ui, name, glyph, Some(color), open, true) {
+                if row(ui, name, Glyph::Icon(glyph), words, Some(color), open, true) {
                     self.toggle(page);
                 }
             }
@@ -892,10 +914,17 @@ impl RaysApp {
             }
             Link::Failed(e) => (DANGER, t!("No pude leerlos"), lang::error(e), false),
         };
+        let words = self.motion.words();
+        if words == 0.0 {
+            return self.narrow_card(ui, card, color, &format!("{title}\n{detail}"), simulated);
+        }
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(card));
+        ui.set_clip_rect(card.intersect(ui.clip_rect()));
+        ui.multiply_opacity(words);
         let paint = ui.painter();
         paint.circle_filled(card.min + vec2(18.0, 22.0), 4.0, color);
         paint.text(card.min + vec2(31.0, 22.0), Align2::LEFT_CENTER, title, theme::medium(13.0), TEXT);
-        let detail_ui = Rect::from_min_size(card.min + vec2(14.0, 34.0), vec2(card.width() - 28.0, 16.0));
+        let detail_ui = Rect::from_min_size(card.min + vec2(14.0, 34.0), vec2((card.width() - 28.0).max(20.0), 16.0));
         ui.scope_builder(UiBuilder::new().max_rect(detail_ui), |ui| {
             let text = egui::RichText::new(&detail).font(theme::regular(12.0)).color(TEXT_2);
             ui.add(egui::Label::new(text).truncate());
@@ -914,6 +943,109 @@ impl RaysApp {
                 self.worker.send(Command::Refresh);
             }
         });
+    }
+
+    fn narrow_card(&mut self, ui: &mut Ui, card: Rect, color: Color32, help: &str, simulated: bool) {
+        let state = Rect::from_min_size(card.min, vec2(card.width(), 44.0));
+        ui.painter().circle_filled(state.center(), 4.5, color);
+        ui.interact(state, Id::unique("estado"), Sense::hover()).on_hover_text(help);
+        let button = Rect::from_center_size(pos2(card.center().x, card.bottom() - 26.0), vec2(32.0, 32.0));
+        ui.scope_builder(UiBuilder::new().max_rect(button), |ui| {
+            let (glyph, label, command) = if simulated {
+                (icon::CLOSE, t!("Salir de simulación"), Command::Simulate(false))
+            } else if matches!(self.link, Link::Searching) {
+                (icon::HEADPHONES, t!("Probar simulación"), Command::Simulate(true))
+            } else {
+                (icon::REFRESH, t!("Volver a leer"), Command::Refresh)
+            };
+            if icon_button(ui, glyph, label, true).clicked() {
+                self.worker.send(command);
+            }
+        });
+    }
+
+    /// Título de la lista. Al pulsarlo se recoge o se despliega.
+    fn list_header(&mut self, ui: &mut Ui, head: Rect, words: f32) {
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(head));
+        ui.set_clip_rect(head.expand(3.0).intersect(ui.clip_rect()));
+        ui.multiply_opacity(words);
+        let title = Rect::from_min_max(head.min, pos2((head.right() - 70.0).max(head.left()), head.bottom()));
+        let response = ui.interact(title, Id::unique("lista"), Sense::click());
+        let hover = ui.ctx().animate_bool_with_time(response.id, response.hovered(), 0.14);
+        let ink = theme::mix(TEXT_3, TEXT, hover);
+        let end = ui.painter().text(
+            head.left_center() + vec2(10.0, 0.0),
+            Align2::LEFT_CENTER,
+            t!("Perfiles"),
+            theme::medium(12.0),
+            ink,
+        );
+        let glyph = if self.settings.folded { icon::RIGHT } else { icon::DOWN };
+        ui.painter().text(pos2(end.right() + 13.0, head.center().y), Align2::CENTER_CENTER, glyph, theme::icons(13.0), ink);
+        focus_ring(ui, &response, title.shrink(3.0), 7.0);
+        let folded = self.settings.folded;
+        response.widget_info(|| WidgetInfo::selected(Role::Button, true, !folded, t!("Perfiles")));
+        let help = if folded { t!("Desplegar la lista") } else { t!("Recoger la lista") };
+        if response.on_hover_text(help).clicked() {
+            self.settings.folded = !folded;
+            self.settings_changed = Some(0.0);
+        }
+        let tools = Rect::from_min_max(pos2(head.right() - 68.0, head.top()), head.max);
+        ui.scope_builder(UiBuilder::new().max_rect(tools).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if icon_button(ui, icon::IMPORT, t!("Importar AutoEQ o perfil"), true).clicked() {
+                self.files.pick(ui.ctx(), self.store.profiles_dir());
+            }
+            if icon_button(ui, icon::PLUS, t!("Nuevo perfil"), true).clicked() {
+                self.add(ui.ctx(), Profile::flat(t!("Nuevo perfil")));
+            }
+        });
+    }
+
+    fn search_field(&mut self, ui: &mut Ui, space: Rect, opacity: f32) {
+        let ui = &mut ui.new_child(UiBuilder::new().max_rect(space));
+        ui.set_clip_rect(space.intersect(ui.clip_rect()));
+        ui.multiply_opacity(opacity);
+        let field = Rect::from_min_size(space.min, vec2(space.width(), 32.0));
+        ui.painter().rect_filled(field, 9.0, Color32::from_black_alpha(70));
+        let glass = field.left_center() + vec2(19.0, 0.0);
+        ui.painter().text(glass, Align2::CENTER_CENTER, icon::SEARCH, theme::icons(14.0), TEXT_3);
+        let inner = Rect::from_min_max(field.min + vec2(38.0, 7.0), field.max - vec2(8.0, 6.0));
+        if inner.width() < 20.0 {
+            return;
+        }
+        let edit = TextEdit::singleline(&mut self.search).font(theme::regular(13.0)).frame(Frame::NONE);
+        let edit = edit.hint_text(t!("Buscar")).margin(egui::Margin::ZERO).desired_width(inner.width());
+        let response = ui.new_child(UiBuilder::new().max_rect(inner)).add(edit.id(Id::unique("search")));
+        response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, t!("Buscar perfil")));
+    }
+
+    /// Qué muestra la gráfica, y el selector para cambiarlo.
+    fn graph_header(&mut self, ui: &mut Ui, graph: Rect, accent: Color32) {
+        let strip = Rect::from_min_size(graph.min + vec2(20.0, 10.0), vec2(graph.width() - 30.0, 32.0));
+        ui.scope_builder(UiBuilder::new().max_rect(strip).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+            let mut at = usize::from(!self.settings.real);
+            if segmented(ui, t!("Gráfica"), &[t!("Respuesta real"), t!("Solo EQ")], &mut at) {
+                self.settings.real = at == 0;
+                self.settings_changed = Some(0.0);
+            }
+        });
+        let legend = |x: f32, color: Color32, text: &str| {
+            let y = strip.center().y;
+            ui.painter().line_segment([pos2(x, y), pos2(x + 14.0, y)], Stroke::new(2.4, color));
+            ui.painter().text(pos2(x + 21.0, y), Align2::LEFT_CENTER, text, theme::regular(12.0), TEXT_2).right() + 20.0
+        };
+        let line = theme::mix(accent, Color32::WHITE, 0.25);
+        if self.settings.real {
+            let next = legend(strip.left(), line, t!("Con este sonido"));
+            let end = legend(next, white(0.42), t!("Rays sin ecualizar"));
+            let zone = Rect::from_min_max(strip.min, pos2(end, strip.bottom()));
+            ui.interact(zone, Id::unique("leyenda"), Sense::hover()).on_hover_text(t!(
+                "Medición de los Rays que muestra la web de Moondrop, con 0 dB en 500 Hz. Tu unidad y tu oído pueden variar un poco. No incluye el pre-gain"
+            ));
+        } else {
+            legend(strip.left(), line, t!("Lo que añade el ecualizador. 0 dB = tus Rays sin ecualizar"));
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, area: Rect, draft: &mut Profile, rejected: &[(usize, rays_core::OutOfRange)]) {
@@ -945,9 +1077,6 @@ impl RaysApp {
 
         let (text, color, help) = if let Some((i, why)) = rejected.first() {
             (t!("La banda {} no cabe en el DSP. Baja su ganancia o sube su Q", i + 1), DANGER, lang::out_of_range(why))
-        } else if self.comparing {
-            let help = t!("Usa el mismo pre-gain que tu perfil, para comparar a igual nivel").to_owned();
-            (t!("Comparando: ahora suena sin ecualizar").to_owned(), WARN, help)
         } else if let Some(rule) = &self.playing {
             let help = t!("Vuelve a sonar lo guardado en tus Rays al cerrar la app o al desactivar su perfil").to_owned();
             (t!("Ahora suena «{}» por {}", rule.profile, rule.app), OK, help)
@@ -1040,18 +1169,6 @@ impl RaysApp {
             }
             if !on_device && icon_button(ui, icon::RESET, t!("Poner todas las ganancias a cero"), true).clicked() {
                 draft.bands.iter_mut().for_each(|b| b.gain = 0.0);
-            }
-            let label = if self.comparing {
-                t!("Volver a tu sonido (Ctrl+B)")
-            } else {
-                t!("Comparar con el sonido sin ecualizar (Ctrl+B)")
-            };
-            let compare = icon_button(ui, icon::COMPARE, label, self.can_write() && rejected.is_empty());
-            if self.comparing {
-                ui.painter().rect_stroke(compare.rect, 8.0, Stroke::new(1.5, WARN), StrokeKind::Inside);
-            }
-            if compare.clicked() {
-                self.comparing = !self.comparing;
             }
             if icon_button(ui, icon::REDO, t!("Rehacer (Ctrl+Y)"), !self.redo.is_empty()).clicked() {
                 self.redo(ui.ctx());
@@ -1211,10 +1328,13 @@ impl RaysApp {
         let moving = self.motion.toast.step(f32::from(visible), dt, SOFT);
         if let Some(toast) = &self.toast {
             let t = self.motion.toast.value;
-            let galley = paint.layout(toast.text.clone(), theme::medium(13.0), TEXT, screen.width() - SIDEBAR - 120.0);
+            let galley =
+                paint.layout(toast.text.clone(), theme::medium(13.0), TEXT, screen.width() - self.motion.sidebar() - 120.0);
             let size = galley.size() + vec2(46.0, 20.0);
-            let center =
-                pos2((screen.left() + SIDEBAR + screen.right()) / 2.0, screen.top() + 14.0 + size.y / 2.0 - (1.0 - t) * 26.0);
+            let center = pos2(
+                (screen.left() + self.motion.sidebar() + screen.right()) / 2.0,
+                screen.top() + 14.0 + size.y / 2.0 - (1.0 - t) * 26.0,
+            );
             let rect = Rect::from_center_size(center, size);
             paint.rect_filled(rect, 12.0, Color32::from_rgb(46, 46, 53).gamma_multiply(t));
             paint.rect_stroke(rect, 12.0, Stroke::new(1.0, white(0.10 * t)), StrokeKind::Inside);
@@ -1244,13 +1364,42 @@ impl RaysApp {
     }
 }
 
-fn row(ui: &mut Ui, name: &str, glyph: &str, accent: Option<Color32>, selected: bool, enabled: bool) -> bool {
+enum Glyph<'a> {
+    Icon(&'a str),
+    /// El icono de perfil, que en la barra recogida pasa a ser sus iniciales.
+    Profile,
+}
+
+/// Dos letras para reconocer un perfil: «FPS 1» da «F1» y «Más graves», «MG».
+fn initials(name: &str) -> String {
+    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let first = words.next().unwrap_or("?");
+    let mut found: String = first.chars().take(1).collect();
+    match words.next_back() {
+        Some(last) => found.extend(last.chars().take(1)),
+        None => found.extend(first.chars().skip(1).take(1)),
+    }
+    found.to_uppercase()
+}
+
+fn row(ui: &mut Ui, name: &str, glyph: Glyph<'_>, words: f32, accent: Option<Color32>, selected: bool, enabled: bool) -> bool {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), sense);
+    let (rect, mut response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), sense);
     let hover = ui.ctx().animate_bool_with_time(response.id, enabled && response.hovered() && !selected, 0.14);
     ui.painter().rect_filled(rect, 9.0, white(0.05 * hover));
     let color = accent.filter(|_| enabled).unwrap_or(white(0.25));
-    ui.painter().text(rect.left_center() + vec2(19.0, 0.0), Align2::CENTER_CENTER, glyph, theme::icons(15.0), color);
+    let at = rect.left_center() + vec2(20.0, 0.0);
+    let paint = ui.painter();
+    match glyph {
+        Glyph::Icon(glyph) => {
+            paint.text(at, Align2::CENTER_CENTER, glyph, theme::icons(15.0), color);
+        }
+        Glyph::Profile => {
+            paint.text(at, Align2::CENTER_CENTER, icon::PROFILE, theme::icons(15.0), color.gamma_multiply(words));
+            let short = color.gamma_multiply(1.0 - words);
+            paint.text(at, Align2::CENTER_CENTER, initials(name), theme::semibold(12.5), short);
+        }
+    }
     let ink = if !enabled {
         white(0.35)
     } else if selected {
@@ -1258,7 +1407,12 @@ fn row(ui: &mut Ui, name: &str, glyph: &str, accent: Option<Color32>, selected: 
     } else {
         theme::mix(TEXT_2, TEXT, hover)
     };
-    elided(ui, rect.left_center() + vec2(38.0, 0.0), rect.width() - 48.0, name, theme::medium(13.5), ink);
+    if words > 0.0 {
+        let width = (rect.width() - 48.0).max(0.0);
+        elided(ui, rect.left_center() + vec2(38.0, 0.0), width, name, theme::medium(13.5), ink.gamma_multiply(words));
+    } else {
+        response = response.on_hover_text(name);
+    }
     focus_ring(ui, &response, rect.shrink(2.0), 8.0);
     response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, name));
     response.clicked()
@@ -1379,7 +1533,7 @@ impl eframe::App for RaysApp {
         }
 
         window::titlebar(ui);
-        moving |= self.sidebar(ui, Rect::from_min_size(screen.min, vec2(SIDEBAR, screen.height())), dt);
+        moving |= self.sidebar(ui, Rect::from_min_size(screen.min, vec2(self.motion.sidebar(), screen.height())), dt);
 
         let mut draft = self.current();
         let shown = if draft == current { self.motion.profile(&current) } else { self.motion.profile(&draft) };
@@ -1387,7 +1541,7 @@ impl eframe::App for RaysApp {
         let rejected = draft.rejected();
         let bad: Vec<usize> = rejected.iter().map(|(i, _)| *i).collect();
         let main = Rect::from_min_max(
-            pos2(screen.left() + SIDEBAR + MARGIN, screen.top() + TITLEBAR + 4.0),
+            pos2(screen.left() + self.motion.sidebar() + MARGIN, screen.top() + TITLEBAR + 4.0),
             screen.max - vec2(MARGIN, 22.0),
         );
         if self.page != Page::Sound {
@@ -1420,7 +1574,9 @@ impl eframe::App for RaysApp {
             let graph = Rect::from_min_max(pos2(main.left(), main.top() + 80.0), pos2(main.right(), pills.top() - 16.0));
             ui.painter().rect_filled(graph, 16.0, Color32::from_black_alpha(72));
             ui.painter().rect_stroke(graph, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
-            Curve { profile: &mut draft, shown: &shown, selected: &mut self.band, accent, rejected: &bad }.show(ui, graph);
+            let real = self.motion.real.value;
+            Curve { profile: &mut draft, shown: &shown, selected: &mut self.band, accent, rejected: &bad, real }.show(ui, graph);
+            self.graph_header(ui, graph, accent);
             moving |= self.pills(ui, pills, &draft, &bad, dt);
             self.inspector(ui, inspector, &mut draft, accent);
 
@@ -1487,6 +1643,12 @@ mod tests {
         assert_eq!(free("FPS 1"), "FPS 1 (2)");
         assert_eq!(free("FPS 2"), "FPS 2");
         assert_eq!((free("Graves 2"), free("Mi preset")), ("Graves 3".into(), "Mi preset 2".into()));
+    }
+
+    #[test]
+    fn initials_tell_presets_apart() {
+        let short = ["FPS 1", "FPS 2", "Más graves", "Default", "Juegos 3A", "ñu", "1", "…"].map(initials);
+        assert_eq!(short, ["F1", "F2", "MG", "DE", "J3", "ÑU", "1", "?"]);
     }
 
     #[test]

@@ -30,7 +30,8 @@ pub mod icon {
     pub const FOLDER: &str = "\u{e0d7}";
     pub const FOLDER_OPEN: &str = "\u{e247}";
     pub const REDO: &str = "\u{e2a0}";
-    pub const COMPARE: &str = "\u{e382}";
+    pub const PANEL: &str = "\u{e12a}";
+    pub const RIGHT: &str = "\u{e06f}";
     pub const SEARCH: &str = "\u{e151}";
     pub const AUTO: &str = "\u{e1b4}";
     pub const DOWN: &str = "\u{e06d}";

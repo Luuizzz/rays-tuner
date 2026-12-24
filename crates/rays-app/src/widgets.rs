@@ -185,12 +185,13 @@ fn rainbow(rect: Rect) -> Mesh {
 
 /// Opciones excluyentes en una misma barra. Devuelve `true` si cambia la elegida.
 pub fn segmented(ui: &mut Ui, name: &str, options: &[&str], selected: &mut usize) -> bool {
-    const CELL: f32 = 58.0;
-    let (bar, _) = ui.allocate_exact_size(vec2(CELL * options.len() as f32 + 6.0, 32.0), Sense::hover());
+    let widest = |text: &&str| ui.painter().layout_no_wrap((*text).into(), theme::medium(12.5), TEXT).size().x + 20.0;
+    let width = options.iter().map(widest).fold(58.0, f32::max);
+    let (bar, _) = ui.allocate_exact_size(vec2(width * options.len() as f32 + 6.0, 32.0), Sense::hover());
     ui.painter().rect_filled(bar, 10.0, Color32::from_black_alpha(70));
     let before = *selected;
     let slide = ui.ctx().animate_value_with_time(Id::unique(("segmented", name)), before as f32, 0.16);
-    let cell = |i: f32| Rect::from_min_size(bar.min + vec2(3.0 + i * CELL, 3.0), vec2(CELL, 26.0));
+    let cell = |i: f32| Rect::from_min_size(bar.min + vec2(3.0 + i * width, 3.0), vec2(width, 26.0));
     ui.painter().rect_filled(cell(slide), 8.0, white(0.16));
     for (i, label) in options.iter().enumerate() {
         let rect = cell(i as f32);
