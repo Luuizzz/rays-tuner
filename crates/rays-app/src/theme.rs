@@ -1,8 +1,10 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, ecolor::Hsva};
 
 use rays_core::Profile;
+use serde::{Deserialize, Serialize};
 
 pub const TEXT: Color32 = Color32::from_rgb(244, 244, 247);
 pub const TEXT_2: Color32 = Color32::from_rgb(172, 172, 182);
@@ -39,6 +41,39 @@ pub mod icon {
     pub const PENCIL: &str = "\u{e1f9}";
     pub const PLAY: &str = "\u{e13c}";
     pub const PROFILE: &str = "\u{e29a}";
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    #[default]
+    Gradient,
+    Black,
+    Graphite,
+}
+
+impl Style {
+    pub const ALL: [Self; 3] = [Self::Gradient, Self::Black, Self::Graphite];
+
+    /// Fondo liso del estilo. `None` si es el degradado.
+    pub fn flat(self) -> Option<Color32> {
+        match self {
+            Self::Gradient => None,
+            Self::Black => Some(Color32::from_rgb(8, 8, 9)),
+            Self::Graphite => Some(Color32::from_rgb(27, 27, 29)),
+        }
+    }
+}
+
+static ON_BLACK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_style(style: Style) {
+    ON_BLACK.store(style == Style::Black, Ordering::Relaxed);
+}
+
+/// Relleno de las tarjetas: oscurece el fondo, salvo en negro, donde lo aclara un poco.
+pub fn panel() -> Color32 {
+    if ON_BLACK.load(Ordering::Relaxed) { white(0.02) } else { Color32::from_black_alpha(72) }
 }
 
 /// Blanco translúcido, para superficies sobre el fondo animado.

@@ -23,6 +23,7 @@ Abre `rays-tuner.exe` con los Rays conectados por USB-C. Para probarlo sin ellos
 - Suelta un `.txt` de AutoEQ sobre la ventana para importarlo. Solo se admiten filtros peaking y hasta 8 bandas.
 - La gráfica muestra la respuesta de los Rays con tu sonido, y en gris la de los Rays sin ecualizar. Con «Solo EQ» (`Ctrl+B`) ves únicamente lo que añade el ecualizador.
 - La respuesta sin ecualizar es la medición que muestra la web de Moondrop: 64 puntos, con 0 dB en 500 Hz. Tomada de los datos de `windowsedd/moondrop-hub-desktop` y contrastada con la gráfica de la web. Tu unidad puede variar un poco.
+- «Solo ver» (`Ctrl+P`), arriba a la derecha, te deja recorrer y editar perfiles sin enviar nada a los Rays. Al apagarlo, suena el que estés viendo.
 - `Ctrl+Z` deshace, también si eliminas un perfil.
 
 ### Traer un preset de la web
@@ -35,8 +36,10 @@ Si lo que tienen los Rays ya está entre tus perfiles, la app te dice en cuál. 
 
 ### Personalizar
 
+![Estilo grafito](docs/grafito.png)
+
 - `Ctrl+L` recoge la barra lateral y deja solo los iconos. Al pulsar «Perfiles» se recoge la lista.
-- En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz, el idioma (español o inglés) y la carpeta de perfiles. Nada de eso se envía a los auriculares.
+- En «Ajustes» (`Ctrl+,`) eliges el estilo (degradado, negro o grafito) y cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz, el idioma (español o inglés) y la carpeta de perfiles. Nada de eso se envía a los auriculares.
 
 ### Perfiles automáticos
 

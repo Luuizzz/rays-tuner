@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::lang::{Language, t};
 use crate::rules::Auto;
 use crate::store::replace;
-use crate::theme::{self, TEXT, TEXT_2, TEXT_3, icon, mix, white};
+use crate::theme::{self, Style, TEXT, TEXT_2, TEXT_3, icon, mix, white};
 use crate::widgets::{Knob, focus_ring, parse_number, segmented, switch, text_button};
 
 pub const ZOOMS: [f32; 4] = [0.9, 1.0, 1.1, 1.25];
@@ -22,6 +22,7 @@ const PAD: f32 = 20.0;
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
+    pub style: Style,
     /// Tono principal en grados. `None` lo deduce del sonido del perfil.
     pub hue: Option<f32>,
     /// Tono secundario del fondo. `None` lo deduce del principal.
@@ -54,6 +55,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: Language::default(),
+            style: Style::default(),
             hue: None,
             second_hue: None,
             vividness: 0.58,
@@ -114,7 +116,15 @@ impl Settings {
         replace(&dir.join("ajustes.json"), serde_json::to_string_pretty(self)?.as_bytes())
     }
 
+    /// Color de los iconos de la lista: cada perfil el suyo, o gris en los estilos sobrios.
+    pub fn icon(&self, tilt: f32) -> Color32 {
+        if self.style == Style::Gradient { self.accent(tilt) } else { TEXT_2 }
+    }
+
     pub fn accent(&self, tilt: f32) -> Color32 {
+        if self.style == Style::Graphite {
+            return Color32::from_rgb(168, 168, 176);
+        }
         theme::color(self.hue.unwrap_or_else(|| theme::hue(tilt)), self.vividness)
     }
 
@@ -128,6 +138,7 @@ impl Settings {
     fn reset_look(&mut self) {
         let look = Self::default();
         *self = Self {
+            style: look.style,
             hue: look.hue,
             second_hue: look.second_hue,
             vividness: look.vividness,
@@ -158,39 +169,60 @@ impl Settings {
         inside(ui, body, Layout::top_down(Align::Min), |ui| {
             ScrollArea::vertical().id_salt("ajustes").auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 14.0;
-                card(ui, "Color", 128.0, |ui, rect| {
-                    let [left, right] = split(rect, 36.0);
-                    hue_picker(ui, left, t!("Principal"), t!("según el sonido del perfil"), &mut self.hue, colors[0]);
-                    hue_picker(ui, right, t!("Secundario"), t!("según el principal"), &mut self.second_hue, colors[1]);
+                card(ui, t!("Estilo"), 32.0, |ui, rect| {
+                    inside(ui, rect, Layout::left_to_right(Align::Center), |ui| {
+                        let mut at = Style::ALL.iter().position(|s| *s == self.style).unwrap_or(0);
+                        if segmented(ui, t!("Estilo"), &[t!("Degradado"), t!("Negro"), t!("Grafito")], &mut at) {
+                            self.style = Style::ALL[at];
+                        }
+                        ui.add_space(12.0);
+                        let note = match self.style {
+                            Style::Gradient => t!("El fondo sigue al sonido del perfil"),
+                            Style::Black => t!("Fondo liso, con color solo en la curva y los controles"),
+                            Style::Graphite => t!("Gris liso, sin color"),
+                        };
+                        ui.label(RichText::new(note).font(theme::regular(12.5)).color(TEXT_2));
+                    });
                 });
-                card(ui, t!("Degradado"), 56.0, |ui, rect| {
-                    let sliders: [(&str, &mut f32, f32); 4] = [
-                        (t!("Intensidad"), &mut self.glow, 1.5),
-                        (t!("Viveza"), &mut self.vividness, 0.9),
-                        (t!("Luz de fondo"), &mut self.light, 2.0),
-                        (t!("Movimiento"), &mut self.speed, 3.0),
-                    ];
-                    let gap = 26.0;
-                    let width = (rect.width() - gap * 3.0) / 4.0;
-                    for (i, (label, value, max)) in sliders.into_iter().enumerate() {
-                        let still = label == t!("Movimiento") && self.reduce_motion;
-                        let at = Rect::from_min_size(rect.min + vec2(i as f32 * (width + gap), 0.0), vec2(width, 52.0));
-                        inside(ui, at, Layout::top_down(Align::Min), |ui| {
-                            let knob = Knob {
-                                label,
-                                range: 0.0..=max,
-                                log: false,
-                                bipolar: false,
-                                hues: false,
-                                enabled: !still,
-                                format: |v| format!("{:.0} %", v * 100.0),
-                                parse: |text| parse_number(text.trim().trim_end_matches('%')).map(|v| v / 100.0),
-                            };
-                            let shown = *value;
-                            knob.show(ui, value, shown, colors[0]);
-                        });
-                    }
-                });
+                if self.style != Style::Graphite {
+                    card(ui, "Color", 128.0, |ui, rect| {
+                        let [left, right] = split(rect, 36.0);
+                        hue_picker(ui, left, t!("Principal"), t!("según el sonido del perfil"), &mut self.hue, colors[0]);
+                        if self.style == Style::Gradient {
+                            hue_picker(ui, right, t!("Secundario"), t!("según el principal"), &mut self.second_hue, colors[1]);
+                        }
+                    });
+                }
+                if self.style == Style::Gradient {
+                    card(ui, t!("Degradado"), 56.0, |ui, rect| {
+                        let sliders: [(&str, &mut f32, f32); 4] = [
+                            (t!("Intensidad"), &mut self.glow, 1.5),
+                            (t!("Viveza"), &mut self.vividness, 0.9),
+                            (t!("Luz de fondo"), &mut self.light, 2.0),
+                            (t!("Movimiento"), &mut self.speed, 3.0),
+                        ];
+                        let gap = 26.0;
+                        let width = (rect.width() - gap * 3.0) / 4.0;
+                        for (i, (label, value, max)) in sliders.into_iter().enumerate() {
+                            let still = label == t!("Movimiento") && self.reduce_motion;
+                            let at = Rect::from_min_size(rect.min + vec2(i as f32 * (width + gap), 0.0), vec2(width, 52.0));
+                            inside(ui, at, Layout::top_down(Align::Min), |ui| {
+                                let knob = Knob {
+                                    label,
+                                    range: 0.0..=max,
+                                    log: false,
+                                    bipolar: false,
+                                    hues: false,
+                                    enabled: !still,
+                                    format: |v| format!("{:.0} %", v * 100.0),
+                                    parse: |text| parse_number(text.trim().trim_end_matches('%')).map(|v| v / 100.0),
+                                };
+                                let shown = *value;
+                                knob.show(ui, value, shown, colors[0]);
+                            });
+                        }
+                    });
+                }
                 card(ui, t!("Interfaz"), if cfg!(windows) { 116.0 } else { 74.0 }, |ui, rect| {
                     let line = |n: f32| Rect::from_min_size(rect.min + vec2(0.0, n * 42.0), vec2(rect.width(), 32.0));
                     inside(ui, line(0.0), Layout::left_to_right(Align::Center), |ui| {
@@ -252,10 +284,11 @@ impl Settings {
                         }
                     });
                 });
-                card(ui, t!("Atajos"), 62.0, |ui, rect| {
+                card(ui, t!("Atajos"), 84.0, |ui, rect| {
                     let keys = [
                         ("Ctrl+S", t!("Guardar")),
                         ("Ctrl+B", t!("Cambiar la gráfica")),
+                        ("Ctrl+P", t!("Solo ver")),
                         ("Ctrl+L", t!("Barra lateral")),
                         ("Ctrl+N", t!("Nuevo perfil")),
                         ("Ctrl+D", t!("Duplicar")),
@@ -265,7 +298,7 @@ impl Settings {
                         (t!("Doble clic"), t!("Punto a 0 dB")),
                     ];
                     for (i, (key, what)) in keys.into_iter().enumerate() {
-                        let (column, line) = ((i / 3) as f32, (i % 3) as f32);
+                        let (column, line) = ((i / 4) as f32, (i % 4) as f32);
                         let at = rect.min + vec2(column * rect.width() / 3.0, 8.0 + line * 22.0);
                         let end = ui.painter().text(at, Align2::LEFT_CENTER, key, theme::medium(12.0), TEXT).right();
                         ui.painter().text(pos2(end + 8.0, at.y), Align2::LEFT_CENTER, what, theme::regular(12.0), TEXT_2);
@@ -290,7 +323,7 @@ fn split(rect: Rect, gap: f32) -> [Rect; 2] {
 
 pub fn card(ui: &mut Ui, title: &str, height: f32, add: impl FnOnce(&mut Ui, Rect)) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 32.0 + PAD * 1.5), Sense::hover());
-    ui.painter().rect_filled(rect, 16.0, Color32::from_black_alpha(72));
+    ui.painter().rect_filled(rect, 16.0, theme::panel());
     ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
     ui.painter().text(rect.min + vec2(PAD, 22.0), Align2::LEFT_CENTER, title, theme::semibold(13.5), TEXT);
     let content = Rect::from_min_size(rect.min + vec2(PAD, 42.0), vec2(rect.width() - PAD * 2.0, height));
@@ -378,7 +411,13 @@ mod tests {
     #[test]
     fn resetting_the_look_keeps_the_rest() {
         let folder = Some(PathBuf::from("x"));
-        let mut s = Settings { hue: Some(3.0), to_tray: false, profiles_dir: folder.clone(), ..Settings::default() };
+        let mut s = Settings {
+            hue: Some(3.0),
+            style: Style::Graphite,
+            to_tray: false,
+            profiles_dir: folder.clone(),
+            ..Settings::default()
+        };
         s.reset_look();
         assert_eq!(s, Settings { to_tray: false, profiles_dir: folder, ..Settings::default() });
     }

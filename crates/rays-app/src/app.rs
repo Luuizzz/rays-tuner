@@ -78,6 +78,8 @@ struct Motion {
     side: Spring,
     /// Lista de perfiles: 0 recogida, 1 desplegada.
     list: Spring,
+    /// Fondo liso de los estilos sobrios, y su opacidad.
+    flat: [Spring; 4],
     /// Gráfica: 0 solo el ecualizador, 1 la respuesta de los Rays.
     real: Spring,
 }
@@ -96,6 +98,7 @@ impl Motion {
             side: Spring::at(f32::from(!settings.narrow)),
             list: Spring::at(f32::from(settings.narrow || !settings.folded)),
             real: Spring::at(f32::from(settings.real)),
+            flat: flat(settings, [0.0; 3]).map(Spring::at),
         }
     }
 
@@ -114,6 +117,10 @@ impl Motion {
         moving |= self.side.step(f32::from(!settings.narrow), dt, SNAPPY);
         moving |= self.list.step(f32::from(settings.narrow || !settings.folded), dt, SNAPPY);
         moving |= self.real.step(f32::from(settings.real), dt, SOFT);
+        let [r, g, b, _] = self.flat.map(|c| c.value);
+        for (spring, target) in self.flat.iter_mut().zip(flat(settings, [r, g, b])) {
+            moving |= spring.step(target, dt, SOFT);
+        }
         moving |= self.tilt.step(theme::tilt(profile), dt, SOFT / 2.0);
         let tilt = self.tilt.value;
         for (springs, color) in self.colors.iter_mut().zip([settings.accent(tilt), settings.second(tilt)]) {
@@ -149,6 +156,12 @@ impl Motion {
     }
 }
 
+/// Color y opacidad del fondo liso. Al volver al degradado se desvanece con el color que tenía.
+fn flat(settings: &Settings, last: [f32; 3]) -> [f32; 4] {
+    let ([r, g, b], opacity) = settings.style.flat().map_or((last, 0.0), |c| (channels(c), 1.0));
+    [r, g, b, opacity]
+}
+
 fn channels(color: Color32) -> [f32; 3] {
     [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.0)
 }
@@ -180,6 +193,10 @@ pub struct RaysApp {
     library: Library,
     undo: Vec<Library>,
     redo: Vec<Library>,
+    /// Modo «Solo ver»: recorrer y editar perfiles no cambia lo que suena.
+    viewing: bool,
+    /// Lo que se estaba probando al activar «Solo ver», que sigue sonando. `None` si no era nada.
+    kept: Option<Profile>,
     search: String,
     editing: bool,
     dirty_since: Option<f64>,
@@ -263,6 +280,8 @@ impl RaysApp {
             library,
             undo: Vec::new(),
             redo: Vec::new(),
+            viewing: false,
+            kept: None,
             search: String::new(),
             editing: false,
             dirty_since: None,
@@ -406,7 +425,7 @@ impl RaysApp {
 
     /// Suena la vista previa del perfil, comprobada y con respaldo.
     fn ready_to_store(&self) -> bool {
-        let sound = self.output == Output::Previewing && self.check.problem.is_none();
+        let sound = !self.viewing && self.output == Output::Previewing && self.check.problem.is_none();
         sound && self.backed_up && self.library.selected.is_some() && self.current().rejected().is_empty()
     }
 
@@ -435,6 +454,9 @@ impl RaysApp {
         if pressed(Modifiers::COMMAND, Key::B) {
             self.settings.real = !self.settings.real;
             self.settings_changed = Some(0.0);
+        }
+        if pressed(Modifiers::COMMAND, Key::P) && (self.viewing || self.can_write()) {
+            self.set_viewing(!self.viewing);
         }
         if pressed(Modifiers::COMMAND, Key::L) {
             self.settings.narrow = !self.settings.narrow;
@@ -607,7 +629,16 @@ impl RaysApp {
 
     /// Lo que pide el usuario desde esta ventana. `None` si no está probando nada.
     fn manual(&self) -> Option<Profile> {
+        if self.viewing {
+            return self.kept.clone();
+        }
         self.library.selected.map(|_| self.current())
+    }
+
+    /// Al activarlo, lo que suena se queda como está. Al apagarlo, suena lo que se ve.
+    fn set_viewing(&mut self, on: bool) {
+        self.kept = if on { self.manual() } else { None };
+        self.viewing = on;
     }
 
     /// Único sitio que decide qué suena: lo que se prueba en la ventana, el perfil de la app que
@@ -632,7 +663,8 @@ impl RaysApp {
             }
             Some((rule, profile)) => {
                 let shown = self.library.selected.is_some().then(|| self.current().name);
-                if shown.is_some_and(|name| name != rule.profile) {
+                self.kept = None;
+                if !self.viewing && shown.is_some_and(|name| name != rule.profile) {
                     self.library.selected = None;
                 }
                 if before.as_ref().map(|b| &b.app) != Some(&rule.app) {
@@ -643,7 +675,7 @@ impl RaysApp {
                 Some(profile)
             }
             None => {
-                if before.is_some() && !testing {
+                if before.is_some() && !testing && !self.viewing {
                     self.library.selected = None;
                 }
                 self.manual()
@@ -676,7 +708,7 @@ impl RaysApp {
                     if let Link::Ready { snapshot, simulated } = &link {
                         self.adopt(ctx, snapshot, *simulated);
                         // Al conectar se muestra lo que suena de verdad.
-                        self.library.selected = None;
+                        (self.library.selected, self.kept) = (None, None);
                         self.failed = None;
                     } else if self.library.selected.is_none()
                         && !matches!(link, Link::Reading)
@@ -704,7 +736,7 @@ impl RaysApp {
                     }
                     // Si hay un envío en camino, solo cambia aquello a lo que se volverá después.
                     if matches!(self.output, Output::Saved | Output::Previewing) {
-                        self.library.selected = None;
+                        (self.library.selected, self.kept) = (None, None);
                         (self.output, self.sent) = (Output::Saved, None);
                         let what = match self.playing.take() {
                             Some(rule) => {
@@ -732,7 +764,7 @@ impl RaysApp {
                 }
                 Event::WriteFailed(e) => {
                     self.output = Output::Saved;
-                    self.library.selected = None;
+                    (self.library.selected, self.kept) = (None, None);
                     self.sent = None;
                     self.failed = self.playing.take().map(|rule| rule.app);
                     self.say(ctx, t!("{}. Volví a tu sonido anterior", lang::error(&e)), DANGER);
@@ -798,7 +830,7 @@ impl RaysApp {
             let position = self.library.selected.map(|i| visible.iter().position(|v| *v == i));
             let target = position.map_or(0.0, |at| list_top + at.unwrap_or(0) as f32 * 38.0);
 
-            let device_accent = self.device.as_ref().map(|d| self.settings.accent(theme::tilt(d)));
+            let device_accent = self.device.as_ref().map(|d| self.settings.icon(theme::tilt(d)));
             if row(
                 ui,
                 t!("Mis Rays"),
@@ -840,7 +872,7 @@ impl RaysApp {
                             &p.name,
                             Glyph::Profile,
                             words,
-                            Some(self.settings.accent(theme::tilt(p))),
+                            Some(self.settings.icon(theme::tilt(p))),
                             self.page == Page::Sound && self.library.selected == Some(i),
                             true,
                         ) {
@@ -1020,6 +1052,21 @@ impl RaysApp {
         response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, t!("Buscar perfil")));
     }
 
+    /// Interruptor «Solo ver», junto a los botones de la ventana.
+    fn view_switch(&mut self, ui: &mut Ui, main: Rect, accent: Color32) {
+        let right = main.right() + MARGIN - 126.0;
+        let place = Rect::from_min_max(pos2(right - 180.0, main.top() - TITLEBAR + 4.0), pos2(right, main.top() - 6.0));
+        ui.scope_builder(UiBuilder::new().max_rect(place).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+            let mut on = self.viewing;
+            let help = t!("Recorre perfiles sin que suenen. Al apagarlo, suena el que estés viendo (Ctrl+P)");
+            if switch(ui, &mut on, t!("Solo ver"), accent).on_hover_text(help).changed() {
+                self.set_viewing(on);
+            }
+            let ink = if self.viewing { TEXT } else { TEXT_2 };
+            ui.label(egui::RichText::new(t!("Solo ver")).font(theme::regular(12.5)).color(ink)).on_hover_text(help);
+        });
+    }
+
     /// Qué muestra la gráfica, y el selector para cambiarlo.
     fn graph_header(&mut self, ui: &mut Ui, graph: Rect, accent: Color32) {
         let strip = Rect::from_min_size(graph.min + vec2(20.0, 10.0), vec2(graph.width() - 30.0, 32.0));
@@ -1077,6 +1124,14 @@ impl RaysApp {
 
         let (text, color, help) = if let Some((i, why)) = rejected.first() {
             (t!("La banda {} no cabe en el DSP. Baja su ganancia o sube su Q", i + 1), DANGER, lang::out_of_range(why))
+        } else if self.viewing {
+            let sounding = match (&self.playing, &self.kept) {
+                (Some(rule), _) => t!("«{}»", rule.profile),
+                (None, Some(kept)) => t!("«{}»", kept.name),
+                (None, None) => t!("lo guardado en tus Rays").to_owned(),
+            };
+            let help = t!("Nada de lo que elijas o edites se envía a tus Rays hasta que apagues «Solo ver»").to_owned();
+            (t!("Solo ver. Ahora suena {}", sounding), WARN, help)
         } else if let Some(rule) = &self.playing {
             let help = t!("Vuelve a sonar lo guardado en tus Rays al cerrar la app o al desactivar su perfil").to_owned();
             (t!("Ahora suena «{}» por {}", rule.profile, rule.app), OK, help)
@@ -1142,6 +1197,17 @@ impl RaysApp {
             let actions =
                 Rect::from_min_max(pos2(area.right() - 320.0, area.top() + 38.0), pos2(area.right(), area.top() + 70.0));
             ui.scope_builder(UiBuilder::new().max_rect(actions).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                if self.viewing {
+                    let differs = self.playing.is_some() || self.kept.as_ref() != Some(&self.current());
+                    let ready = differs && rejected.is_empty();
+                    if primary_button(ui, icon::PLAY, t!("Escuchar este"), ready).clicked() {
+                        self.kept = Some(self.current());
+                    }
+                    if self.kept.is_some() && text_button(ui, icon::UNDO, t!("Volver a lo guardado")).clicked() {
+                        self.kept = None;
+                    }
+                    return;
+                }
                 if self.output == Output::Previewing && self.check.problem.is_some() {
                     if text_button(ui, icon::COPY, t!("Copiar diagnóstico")).clicked() {
                         ui.ctx().copy_text(self.check.detail.clone());
@@ -1499,6 +1565,7 @@ impl eframe::App for RaysApp {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         lang::set(self.settings.language);
+        theme::set_style(self.settings.style);
         self.fit_zoom(ctx);
         let free = ctx.input(|i| i.viewport().maximized != Some(true) && i.viewport().minimized != Some(true));
         if free {
@@ -1515,7 +1582,7 @@ impl eframe::App for RaysApp {
             self.last_active = now;
         }
         // El fondo fluye mientras se usa la app y se detiene poco a poco al dejarla quieta.
-        let still = self.settings.reduce_motion || self.settings.speed == 0.0;
+        let still = self.settings.reduce_motion || self.settings.style.flat().is_some() || self.settings.speed == 0.0;
         let drift = if focused && !still { 1.0 - smoothstep(5.0, 9.0, (now - self.last_active) as f32) } else { 0.0 };
         self.clock += dt * drift * self.settings.speed;
         // Con un paso tan largo los muelles llegan a su destino en un solo fotograma.
@@ -1528,9 +1595,13 @@ impl eframe::App for RaysApp {
         let screen = ui.max_rect();
         ui.painter().rect_filled(screen, 0.0, theme::BASE);
         let look = Look { time: self.clock, colors, glow: self.settings.glow, light: self.settings.light };
-        if let Some(callback) = self.backdrop.paint(screen, look) {
+        let [r, g, b, flat] = self.motion.flat.map(|c| (c.value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        if flat < 255
+            && let Some(callback) = self.backdrop.paint(screen, look)
+        {
             ui.painter().add(callback);
         }
+        ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(r, g, b, flat));
 
         window::titlebar(ui);
         moving |= self.sidebar(ui, Rect::from_min_size(screen.min, vec2(self.motion.sidebar(), screen.height())), dt);
@@ -1569,10 +1640,14 @@ impl eframe::App for RaysApp {
         } else {
             self.header(ui, Rect::from_min_size(main.min, vec2(main.width(), 72.0)), &mut draft, &rejected);
 
+            if self.viewing || self.can_write() {
+                self.view_switch(ui, main, accent);
+            }
+
             let inspector = Rect::from_min_max(pos2(main.left(), main.bottom() - 80.0), main.max);
             let pills = Rect::from_min_max(pos2(main.left(), inspector.top() - 60.0), pos2(main.right(), inspector.top() - 20.0));
             let graph = Rect::from_min_max(pos2(main.left(), main.top() + 80.0), pos2(main.right(), pills.top() - 16.0));
-            ui.painter().rect_filled(graph, 16.0, Color32::from_black_alpha(72));
+            ui.painter().rect_filled(graph, 16.0, theme::panel());
             ui.painter().rect_stroke(graph, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
             let real = self.motion.real.value;
             Curve { profile: &mut draft, shown: &shown, selected: &mut self.band, accent, rejected: &bad, real }.show(ui, graph);
