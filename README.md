@@ -38,7 +38,7 @@ Si lo que tienen los Rays ya está entre tus perfiles, la app te dice en cuál. 
 En «Automático» eliges una app abierta y el perfil que le toca. Suenan sin guardarse en la memoria de los Rays.
 
 - **Juegos:** el perfil suena mientras el juego esté abierto, aunque cambies de ventana. Con dos juegos manda el último que usaste.
-- **Música:** entra tras 30 segundos seguidos en primer plano y sin juegos abiertos. Se queda hasta que cierres la app. Un juego tiene prioridad y, al cerrarlo, la música vuelve al momento.
+- **Música:** entra tras 30 segundos seguidos en primer plano y sin juegos abiertos. Puedes elegir la espera, de 0 a 600 segundos. Se queda hasta que cierres la app. Un juego tiene prioridad y, al cerrarlo, la música vuelve al momento.
 - «Desactivar» dura hasta que cierres esa app. El interruptor general también está en el icono de la bandeja.
 - Si pruebas otro perfil en la ventana, el automático espera hasta que salgas de ella.
 

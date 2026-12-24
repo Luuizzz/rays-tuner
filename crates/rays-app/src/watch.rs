@@ -144,7 +144,7 @@ fn run(shared: &(Mutex<State>, Condvar), wake: impl Fn()) {
         let mut guard = lock(state);
         let before = guard.face();
         let State { auto, director, .. } = &mut *guard;
-        director.observe(&auto.rules, &running, focused.map(String::as_str), Instant::now());
+        director.observe(auto, &running, focused.map(String::as_str), Instant::now());
         guard.open = open;
         let news = guard.face() != before;
         if news {

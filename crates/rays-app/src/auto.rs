@@ -1,13 +1,13 @@
 use eframe::egui::{
-    Align, Align2, Color32, Label, Layout, Popup, PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Stroke, StrokeKind,
-    Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Color32, DragValue, Label, Layout, Popup, PopupCloseBehavior, Rect, Response, RichText, Role, ScrollArea,
+    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 
-use crate::rules::{Auto, Kind, Rule};
+use crate::rules::{Auto, Kind, MAX_DELAY, Rule};
 use crate::settings::{card, inside};
 use crate::theme::{self, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
 use crate::watch::{Presence, Watcher};
-use crate::widgets::{icon_button, switch, text_button};
+use crate::widgets::{icon_button, parse_number, switch, text_button};
 
 const ROW: f32 = 52.0;
 
@@ -52,9 +52,10 @@ impl Page<'_> {
     }
 
     fn group(&self, ui: &mut Ui, auto: &mut Auto, kind: Kind) {
+        let wait = wait(auto.music_delay);
         let (title, about) = match kind {
-            Kind::Game => ("Juegos", "El perfil suena mientras el juego esté abierto, aunque cambies de ventana"),
-            Kind::Music => ("Música", "Entra tras 30 segundos en primer plano, si no hay juegos abiertos"),
+            Kind::Game => ("Juegos", "El perfil suena mientras el juego esté abierto, aunque cambies de ventana".to_owned()),
+            Kind::Music => ("Música", format!("Entra {wait}, si no hay juegos abiertos")),
         };
         let count = auto.rules.iter().filter(|r| r.kind == kind).count();
         card(ui, title, 68.0 + count as f32 * ROW, |ui, rect| {
@@ -64,7 +65,7 @@ impl Page<'_> {
             for (line, (i, rule)) in rows.enumerate() {
                 let at = Rect::from_min_size(rect.min + vec2(0.0, 24.0 + line as f32 * ROW), vec2(rect.width(), ROW - 6.0));
                 ui.push_id(rule.app.clone(), |ui| {
-                    if self.row(ui, at, rule) {
+                    if self.row(ui, at, rule, &wait) {
                         removed = Some(i);
                     }
                 });
@@ -76,6 +77,9 @@ impl Page<'_> {
                 if let Some(app) = self.pick_app(&button, auto) {
                     auto.rules.push(Rule { app, kind, profile: String::new() });
                 }
+                if kind == Kind::Music {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| delay(ui, &mut auto.music_delay));
+                }
             });
             if let Some(i) = removed {
                 auto.rules.remove(i);
@@ -84,7 +88,7 @@ impl Page<'_> {
     }
 
     /// Una app con su perfil. Devuelve `true` si se pidió quitarla.
-    fn row(&self, ui: &mut Ui, at: Rect, rule: &mut Rule) -> bool {
+    fn row(&self, ui: &mut Ui, at: Rect, rule: &mut Rule, wait: &str) -> bool {
         ui.painter().rect_filled(at, 10.0, white(0.045));
         let presence = self.watcher.presence(rule);
         let playing = self.playing.is_some_and(|p| p.app == rule.app);
@@ -96,7 +100,7 @@ impl Page<'_> {
             (Some((_, false)), _) => (WARN, "Una banda de ese perfil no cabe en el DSP".to_owned()),
             (_, Presence::Closed) => (TEXT_3, "Sin abrir".to_owned()),
             (_, Presence::Open) => (TEXT_2, "Abierto, en espera".to_owned()),
-            (_, Presence::Waiting) => (TEXT_2, "Abierta, entra tras 30 segundos en primer plano".to_owned()),
+            (_, Presence::Waiting) => (TEXT_2, format!("Abierta, entra {wait}")),
             (_, Presence::Dismissed) => (TEXT_3, "Desactivado hasta que cierres la app".to_owned()),
         };
         ui.painter().circle_filled(pos2(at.left() + 18.0, at.center().y), 4.0, color);
@@ -137,7 +141,7 @@ impl Page<'_> {
         let arrow = pos2(rect.right() - 16.0, rect.center().y);
         ui.painter().text(arrow, Align2::CENTER_CENTER, icon::DOWN, theme::icons(14.0), TEXT_2);
         let label = format!("Perfil de {}: {text}", rule.app);
-        response.widget_info(|| eframe::egui::WidgetInfo::labeled(eframe::egui::Role::ComboBox, true, &label));
+        response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, &label));
         let chosen = menu(&response, 210.0, self.profiles.len(), |ui| {
             let mut chosen = None;
             if self.profiles.is_empty() {
@@ -171,6 +175,28 @@ impl Page<'_> {
     }
 }
 
+fn wait(seconds: u32) -> String {
+    match seconds {
+        0 => "en cuanto está en primer plano".to_owned(),
+        1 => "tras 1 segundo en primer plano".to_owned(),
+        n => format!("tras {n} segundos en primer plano"),
+    }
+}
+
+/// Espera de la música. Se arrastra o se escribe.
+fn delay(ui: &mut Ui, seconds: &mut u32) {
+    ui.scope(|ui| {
+        ui.style_mut().override_font_id = Some(theme::medium(13.0));
+        ui.visuals_mut().widgets.inactive.weak_bg_fill = white(0.08);
+        ui.spacing_mut().interact_size = vec2(74.0, 30.0);
+        let parse = |text: &str| parse_number(text.trim().trim_end_matches("segundos").trim_end_matches('s'));
+        let field = DragValue::new(seconds).range(0..=MAX_DELAY).speed(0.2).suffix(" s").custom_parser(parse);
+        let response = ui.add(field).on_hover_text("Arrastra, o haz clic para escribir los segundos");
+        response.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "Segundos de espera de la música"));
+    });
+    ui.label(RichText::new("Espera en primer plano").font(theme::regular(12.5)).color(TEXT_2));
+}
+
 fn hint(ui: &mut Ui, text: &str) {
     ui.add_space(4.0);
     ui.label(RichText::new(text).font(theme::regular(12.0)).color(TEXT_2));
@@ -200,6 +226,6 @@ fn item(ui: &mut Ui, text: &str, detail: Option<&str>, chosen: bool) -> bool {
     if let Some(detail) = detail {
         child.add(Label::new(RichText::new(detail).font(theme::regular(11.5)).color(TEXT_2)).truncate());
     }
-    response.widget_info(|| eframe::egui::WidgetInfo::selected(eframe::egui::Role::MenuItem, true, chosen, text));
+    response.widget_info(|| WidgetInfo::selected(Role::MenuItem, true, chosen, text));
     response.clicked()
 }

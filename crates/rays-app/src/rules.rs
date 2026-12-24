@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-/// Tiempo seguido en primer plano para que entre un perfil de música.
-pub const MUSIC_DELAY: Duration = Duration::from_secs(30);
+/// Espera más larga que se puede elegir para la música, en segundos.
+pub const MAX_DELAY: u32 = 600;
 /// Sin observaciones durante este tiempo, la cuenta de la música empieza de nuevo.
 const GAP: Duration = Duration::from_secs(5);
 
@@ -34,18 +34,21 @@ pub struct Rule {
 #[serde(default)]
 pub struct Auto {
     pub on: bool,
+    /// Segundos seguidos en primer plano para que entre un perfil de música.
+    pub music_delay: u32,
     pub rules: Vec<Rule>,
 }
 
 impl Default for Auto {
     fn default() -> Self {
-        Self { on: true, rules: Vec::new() }
+        Self { on: true, music_delay: 30, rules: Vec::new() }
     }
 }
 
 impl Auto {
     /// Una sola regla por app, con el nombre normalizado.
     pub fn sanitized(mut self) -> Self {
+        self.music_delay = self.music_delay.min(MAX_DELAY);
         let mut seen = BTreeSet::new();
         self.rules.iter_mut().for_each(|r| r.app = r.app.trim().to_lowercase());
         self.rules.retain(|r| !r.app.is_empty() && seen.insert(r.app.clone()));
@@ -76,7 +79,9 @@ fn to_end(list: &mut [String], app: &str) {
 
 impl Director {
     /// `running` y `focused` van en minúsculas. `focused` es `None` si no se sabe.
-    pub fn observe(&mut self, rules: &[Rule], running: &BTreeSet<String>, focused: Option<&str>, now: Instant) {
+    pub fn observe(&mut self, auto: &Auto, running: &BTreeSet<String>, focused: Option<&str>, now: Instant) {
+        let rules = &auto.rules;
+        let delay = Duration::from_secs(auto.music_delay.into());
         let of = |kind| rules.iter().filter(move |r| r.kind == kind && running.contains(&r.app));
         self.open = rules.iter().filter(|r| running.contains(&r.app)).map(|r| r.app.clone()).collect();
         self.dismissed.retain(|app| self.open.contains(app));
@@ -97,14 +102,14 @@ impl Director {
         if self.music.iter().any(|app| app == focused) {
             to_end(&mut self.music, focused);
         } else if self.games.is_empty() && !self.dismissed.contains(focused) && of(Kind::Music).any(|r| r.app == focused) {
-            match &self.waiting {
-                Some((app, since)) if app == focused => {
-                    if now.duration_since(*since) >= MUSIC_DELAY {
-                        self.music.push(focused.to_owned());
-                        self.waiting = None;
-                    }
-                }
-                _ => self.waiting = Some((focused.to_owned(), now)),
+            let since = match self.waiting.take() {
+                Some((app, since)) if app == focused => since,
+                _ => now,
+            };
+            if now.duration_since(since) >= delay {
+                self.music.push(focused.to_owned());
+            } else {
+                self.waiting = Some((focused.to_owned(), since));
             }
             return;
         }
@@ -153,7 +158,7 @@ mod tests {
     use super::*;
 
     struct Scene {
-        rules: Vec<Rule>,
+        auto: Auto,
         director: Director,
         now: Instant,
     }
@@ -167,7 +172,7 @@ mod tests {
                 rule("ytm-rs.exe", Kind::Music),
                 rule("otra.exe", Kind::Music),
             ];
-            Self { rules, director: Director::default(), now: Instant::now() }
+            Self { auto: Auto { rules, ..Auto::default() }, director: Director::default(), now: Instant::now() }
         }
 
         /// Pasan `seconds` con estas apps abiertas. La primera está en primer plano.
@@ -175,13 +180,13 @@ mod tests {
             let running = open.iter().map(|a| a.to_string()).collect();
             for _ in 0..seconds {
                 self.now += Duration::from_secs(1);
-                self.director.observe(&self.rules, &running, open.first().copied(), self.now);
+                self.director.observe(&self.auto, &running, open.first().copied(), self.now);
             }
             self.active()
         }
 
         fn active(&self) -> Option<&str> {
-            self.director.active(&self.rules, |r| !r.profile.is_empty()).map(|r| r.app.as_str())
+            self.director.active(&self.auto.rules, |r| !r.profile.is_empty()).map(|r| r.app.as_str())
         }
     }
 
@@ -213,6 +218,21 @@ mod tests {
         assert_eq!(s.pass(500, &["code.exe", "ytm-rs.exe"]), Some("ytm-rs.exe"));
         assert_eq!(s.pass(1, &["code.exe"]), None);
         assert_eq!(s.pass(5, &["ytm-rs.exe"]), None);
+    }
+
+    #[test]
+    fn the_wait_can_be_chosen() {
+        let mut s = Scene::new();
+        s.auto.music_delay = 5;
+        assert_eq!(s.pass(5, &["ytm-rs.exe"]), None);
+        assert_eq!(s.pass(1, &["ytm-rs.exe"]), Some("ytm-rs.exe"));
+        let mut s = Scene::new();
+        s.auto.music_delay = 0;
+        assert_eq!(s.pass(1, &["ytm-rs.exe"]), Some("ytm-rs.exe"));
+        let mut s = Scene::new();
+        s.pass(20, &["ytm-rs.exe"]);
+        s.auto.music_delay = 10;
+        assert_eq!(s.pass(1, &["ytm-rs.exe"]), Some("ytm-rs.exe"));
     }
 
     #[test]
@@ -264,9 +284,9 @@ mod tests {
     #[test]
     fn a_rule_without_profile_is_skipped() {
         let mut s = Scene::new();
-        s.rules[0].profile.clear();
+        s.auto.rules[0].profile.clear();
         assert_eq!(s.pass(1, &["cs2.exe", "elden.exe"]), Some("elden.exe"));
-        s.rules.remove(1);
+        s.auto.rules.remove(1);
         assert_eq!(s.pass(1, &["cs2.exe", "elden.exe"]), None);
     }
 
@@ -274,6 +294,13 @@ mod tests {
     fn rules_are_cleaned() {
         let json = r#"{"rules":[{"app":" CS2.exe","kind":"juego","profile":"FPS"},{"app":"cs2.exe","kind":"musica"},{"app":" ","kind":"juego"}]}"#;
         let auto = serde_json::from_str::<Auto>(json).unwrap().sanitized();
-        assert_eq!(auto, Auto { on: true, rules: vec![Rule { app: "cs2.exe".into(), kind: Kind::Game, profile: "FPS".into() }] });
+        assert_eq!(
+            auto,
+            Auto {
+                on: true,
+                music_delay: 30,
+                rules: vec![Rule { app: "cs2.exe".into(), kind: Kind::Game, profile: "FPS".into() }]
+            }
+        );
     }
 }
