@@ -8,12 +8,12 @@ Ecualizador local para los Moondrop Rays en Windows. Escrito en Rust, sin navega
 
 ## Cómo escribe en los auriculares
 
-- **Vista previa:** al elegir o editar un perfil suena al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Descartar» o al salir de la app.
+- **Probar sin guardar en Rays:** hace sonar el perfil al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Dejar de probar» o al salir de la app.
 - **Guardar en los Rays:** lo escribe en su memoria flash. Solo ocurre al pulsar ese botón, y nunca sin un respaldo previo en disco.
 
 Mientras suena algo sin guardar, `en_ram.json` recuerda qué tenían los Rays. Si la app se cierra a la fuerza, al volver a abrirla devuelve ese sonido, salvo que los hayas desconectado o cambiado desde la web.
 
-Cada envío se relee para comprobarlo. Si algo no coincide, la vista previa sigue sonando, pero no se puede guardar en la memoria y la app muestra la diferencia. No incluye ningún comando de firmware.
+Cada envío se relee para comprobarlo. Si algo no coincide, la prueba sigue sonando, pero no se puede guardar en la memoria y la app muestra la diferencia. No incluye ningún comando de firmware.
 
 ## Uso
 
@@ -23,7 +23,8 @@ Abre `rays-tuner.exe` con los Rays conectados por USB-C. Para probarlo sin ellos
 - Suelta un `.txt` de AutoEQ sobre la ventana para importarlo. Solo se admiten filtros peaking y hasta 8 bandas.
 - La gráfica muestra la respuesta de los Rays con tu sonido, y en gris la de los Rays sin ecualizar. Con «Solo EQ» (`Ctrl+B`) ves únicamente lo que añade el ecualizador.
 - La respuesta sin ecualizar es la medición que muestra la web de Moondrop: 64 puntos, con 0 dB en 500 Hz. Tomada de los datos de `windowsedd/moondrop-hub-desktop` y contrastada con la gráfica de la web. Tu unidad puede variar un poco.
-- «Solo ver» (`Ctrl+P`), arriba a la derecha, te deja recorrer y editar perfiles sin enviar nada a los Rays. Al apagarlo, suena el que estés viendo.
+- Elegir un perfil solo lo muestra. «Probar sin guardar en Rays» (`Ctrl+P`) lo hace sonar, y mientras lo pruebas oyes cada cambio al momento.
+- Los cambios no tocan el perfil hasta que pulses «Guardar» (`Ctrl+S`). Un punto amarillo marca el perfil en la lista.
 - `Ctrl+Z` deshace, también si eliminas un perfil.
 
 ### Traer un preset de la web
@@ -50,7 +51,7 @@ En «Automático» eliges una app abierta y el perfil que le toca. Suenan sin gu
 - **Juegos:** el perfil suena mientras el juego esté abierto, aunque cambies de ventana. Con dos juegos manda el último que usaste.
 - **Música:** entra tras 30 segundos seguidos en primer plano y sin juegos abiertos. Puedes elegir la espera, de 0 a 600 segundos. Se queda hasta que cierres la app. Un juego tiene prioridad y, al cerrarlo, la música vuelve al momento.
 - «Desactivar» dura hasta que cierres esa app. El interruptor general también está en el icono de la bandeja.
-- Si pruebas otro perfil en la ventana, el automático espera hasta que salgas de ella.
+- Si pulsas «Probar sin guardar en Rays» con otro perfil, el automático espera hasta que dejes de probarlo o salgas de la app.
 
 Para saber qué está abierto solo se consulta la lista pública de procesos y ventanas de Windows. No abre ni modifica los procesos de los juegos y no pide permisos de administrador.
 

@@ -46,7 +46,7 @@ fn main() -> eframe::Result {
         .with_app_id("rays-tuner")
         .with_inner_size(settings.window)
         .with_min_inner_size(app::MIN_SIZE)
-        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("icono incluido"))
+        .with_icon(eframe::icon_data::from_png_bytes(settings.style.icon_png()).expect("icono incluido"))
         .with_decorations(false);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(

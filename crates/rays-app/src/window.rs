@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use crate::lang::t;
-use crate::theme::{icon, white};
+use crate::theme::{Style, icon, white};
 use crate::widgets::paint_icon_button;
 
 pub const TITLEBAR: f32 = 44.0;
@@ -118,3 +118,38 @@ pub fn round_corners(cc: &eframe::CreationContext<'_>) {
 
 #[cfg(not(windows))]
 pub fn round_corners(_: &eframe::CreationContext<'_>) {}
+
+/// Cambia el icono de la ventana y de la barra de tareas por el del estilo.
+#[cfg(windows)]
+pub fn set_icon(window: &impl raw_window_handle::HasWindowHandle, style: Style) {
+    use std::sync::Mutex;
+
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LoadImageW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    };
+
+    /// Iconos ya cargados, grande y pequeño. La ventana los usa hasta que se cierra la app.
+    static LOADED: Mutex<[[isize; 2]; 3]> = Mutex::new([[0; 2]; 3]);
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else { return };
+    let id = style.icon();
+    let mut loaded = LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let icons = &mut loaded[usize::from(id) - 1];
+    for (icon, (kind, metric)) in icons.iter_mut().zip([(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)]) {
+        // SAFETY: el icono es un recurso del propio ejecutable y sigue cargado mientras vive la ventana.
+        unsafe {
+            if *icon == 0 {
+                let size = GetSystemMetrics(metric);
+                *icon = LoadImageW(GetModuleHandleW(std::ptr::null()), usize::from(id) as _, IMAGE_ICON, size, size, 0) as isize;
+            }
+            if *icon != 0 {
+                SendMessageW(handle.hwnd.get() as _, WM_SETICON, kind as usize, *icon);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_icon<W>(_: &W, _: Style) {}

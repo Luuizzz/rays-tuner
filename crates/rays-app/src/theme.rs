@@ -55,6 +55,24 @@ pub enum Style {
 impl Style {
     pub const ALL: [Self; 3] = [Self::Gradient, Self::Black, Self::Graphite];
 
+    /// Número del icono dentro del ejecutable, el mismo que en `build.rs`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn icon(self) -> u16 {
+        match self {
+            Self::Gradient => 1,
+            Self::Black => 2,
+            Self::Graphite => 3,
+        }
+    }
+
+    pub fn icon_png(self) -> &'static [u8] {
+        match self {
+            Self::Gradient => include_bytes!("../assets/icon.png"),
+            Self::Black => include_bytes!("../assets/icon-negro.png"),
+            Self::Graphite => include_bytes!("../assets/icon-grafito.png"),
+        }
+    }
+
     /// Fondo liso del estilo. `None` si es el degradado.
     pub fn flat(self) -> Option<Color32> {
         match self {

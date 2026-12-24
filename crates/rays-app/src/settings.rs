@@ -288,7 +288,7 @@ impl Settings {
                     let keys = [
                         ("Ctrl+S", t!("Guardar")),
                         ("Ctrl+B", t!("Cambiar la gráfica")),
-                        ("Ctrl+P", t!("Solo ver")),
+                        ("Ctrl+P", t!("Probar")),
                         ("Ctrl+L", t!("Barra lateral")),
                         ("Ctrl+N", t!("Nuevo perfil")),
                         ("Ctrl+D", t!("Duplicar")),

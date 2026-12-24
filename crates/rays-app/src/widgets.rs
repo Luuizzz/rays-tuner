@@ -36,7 +36,12 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: &str, e
 }
 
 pub fn text_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
-    label_button(ui, icon, label, true, |hover| (white(0.08 + 0.06 * hover), TEXT))
+    text_button_if(ui, icon, label, true)
+}
+
+pub fn text_button_if(ui: &mut Ui, icon: &str, label: &str, enabled: bool) -> Response {
+    let ink = if enabled { TEXT } else { white(0.35) };
+    label_button(ui, icon, label, enabled, |hover| (white(if enabled { 0.08 + 0.06 * hover } else { 0.05 }), ink))
 }
 
 /// La acción principal de la pantalla.

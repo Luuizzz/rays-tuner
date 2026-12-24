@@ -15,10 +15,81 @@ pub const MAX_SIZE: u64 = 1024 * 1024;
 pub struct Library {
     /// `None` cuando se muestra lo leído de los auriculares.
     pub selected: Option<usize>,
+    /// Los perfiles tal como están en la carpeta.
     pub profiles: Vec<Profile>,
+    /// Perfiles editados y aún sin guardar, por nombre.
+    pub drafts: BTreeMap<String, Profile>,
+    /// Cambios sin guardar hechos sobre lo leído de los auriculares.
+    pub loose: Option<Profile>,
+}
+
+fn same_sound(a: &Profile, b: &Profile) -> bool {
+    a.bands == b.bands && a.pre_gain == b.pre_gain && a.auto_pre_gain == b.auto_pre_gain
 }
 
 impl Library {
+    fn of(profiles: Vec<Profile>) -> Self {
+        Self { selected: None, profiles, drafts: BTreeMap::new(), loose: None }
+    }
+
+    /// El perfil con sus cambios sin guardar.
+    pub fn visible(&self, i: usize) -> Option<&Profile> {
+        let saved = self.profiles.get(i)?;
+        Some(self.drafts.get(&saved.name).unwrap_or(saved))
+    }
+
+    pub fn is_edited(&self, i: usize) -> bool {
+        self.profiles.get(i).is_some_and(|p| self.drafts.contains_key(&p.name))
+    }
+
+    /// Apunta una edición sin tocar el perfil guardado. Si vuelve a sonar igual, deja de estar editado.
+    pub fn edit(&mut self, i: usize, profile: Profile) {
+        let saved = &self.profiles[i];
+        if same_sound(saved, &profile) {
+            self.drafts.remove(&saved.name);
+        } else {
+            self.drafts.insert(saved.name.clone(), Profile { name: saved.name.clone(), ..profile });
+        }
+    }
+
+    /// Cambia el nombre. Devuelve `false` si mezclaría cambios sin guardar de dos perfiles.
+    pub fn rename(&mut self, i: usize, name: &str) -> bool {
+        let old = self.profiles[i].name.clone();
+        let taken = self.profiles.iter().any(|p| p.name == name);
+        if taken && (self.drafts.contains_key(name) || self.drafts.contains_key(&old)) {
+            return false;
+        }
+        if let Some(draft) = self.drafts.remove(&old) {
+            self.drafts.insert(name.to_owned(), Profile { name: name.to_owned(), ..draft });
+        }
+        name.clone_into(&mut self.profiles[i].name);
+        true
+    }
+
+    /// Pasa los cambios al perfil y lo devuelve ya guardado.
+    pub fn keep(&mut self, i: usize) -> Profile {
+        if let Some(draft) = self.drafts.remove(&self.profiles[i].name) {
+            self.profiles[i] = draft;
+        }
+        self.profiles[i].clone()
+    }
+
+    /// Pone al día un paso del historial tras guardar: se ve lo mismo que entonces, pero sin guardar.
+    pub fn rebase(&mut self, saved: &Profile) {
+        if let Some(i) = self.profiles.iter().position(|p| p.name == saved.name)
+            && let Some(seen) = self.visible(i).cloned()
+        {
+            self.profiles[i] = saved.clone();
+            self.edit(i, seen);
+        }
+    }
+
+    /// Conserva los cambios sin guardar de los perfiles que siguen existiendo.
+    pub fn adopt_drafts(&mut self, mut drafts: BTreeMap<String, Profile>) {
+        drafts.retain(|name, _| self.profiles.iter().any(|p| p.name == *name));
+        self.drafts = drafts;
+    }
+
     /// Orden alfabético, el mismo que da la carpeta. La selección sigue en su perfil.
     pub fn sort(&mut self) {
         let mut order: Vec<usize> = (0..self.profiles.len()).collect();
@@ -43,7 +114,7 @@ impl Default for Library {
             example(t!("Voces claras"), [(40.0, -1.5, 0.7), (240.0, -2.2, 0.8), (2100.0, 2.8, 0.9), (6500.0, 1.2, 1.2)]),
             example(t!("Más detalle"), [(50.0, 1.0, 0.7), (300.0, -1.8, 0.9), (1250.0, 0.0, 1.0), (7600.0, 3.6, 0.8)]),
         ];
-        Self { selected: Some(0), profiles }
+        Self { selected: Some(0), ..Self::of(profiles) }
     }
 }
 
@@ -90,7 +161,7 @@ impl Store {
     pub fn move_to(&mut self, folder: Option<PathBuf>, current: &Library) -> io::Result<Library> {
         let mut next = Self::new(self.dir.clone(), folder);
         fs::create_dir_all(next.profiles_dir())?;
-        let mut library = Library { selected: None, profiles: next.read_folder()? };
+        let mut library = Library::of(next.read_folder()?);
         if library.profiles.is_empty() {
             next.save(current)?;
             library.profiles.clone_from(&current.profiles);
@@ -105,7 +176,7 @@ impl Store {
     pub fn load(&mut self) -> (Library, Option<String>) {
         let dir = self.profiles_dir();
         let old = self.dir.join("perfiles.json");
-        let (mut library, mut warning) = (Library { selected: None, profiles: Vec::new() }, None);
+        let (mut library, mut warning) = (Library::of(Vec::new()), None);
         let mut migrated = false;
         match fs::read_to_string(&old).map(|text| serde_json::from_str::<Legacy>(&text)) {
             Ok(Ok(legacy)) => {
@@ -162,7 +233,7 @@ impl Store {
 
     fn read_folder(&mut self) -> io::Result<Vec<Profile>> {
         self.known = contents(&self.profiles_dir())?;
-        let mut library = Library { selected: None, profiles: self.known.values().filter_map(Entry::profile).collect() };
+        let mut library = Library::of(self.known.values().filter_map(Entry::profile).collect());
         library.sort();
         Ok(library.profiles)
     }
@@ -374,7 +445,7 @@ mod tests {
     fn an_empty_folder_stays_empty() {
         let mut store = temp("empty");
         fs::create_dir_all(store.profiles_dir()).unwrap();
-        assert_eq!(store.load(), (Library { selected: None, profiles: vec![] }, None));
+        assert_eq!(store.load(), (Library::of(vec![]), None));
         fs::remove_dir_all(&store.dir).unwrap();
     }
 
@@ -413,7 +484,7 @@ mod tests {
     #[test]
     fn renaming_leaves_one_file_and_deleting_keeps_a_copy() {
         let mut store = temp("rename");
-        let mut library = Library { selected: None, profiles: vec![Profile::flat("uno"), Profile::flat("dos")] };
+        let mut library = Library::of(vec![Profile::flat("uno"), Profile::flat("dos")]);
         library.profiles[1].bands[0].gain = 3.0;
         store.save(&library).unwrap();
         library.profiles[0].name = "Tres".into();
@@ -430,13 +501,13 @@ mod tests {
     #[test]
     fn changing_folder_brings_profiles_only_when_it_is_empty() {
         let mut store = temp("move");
-        let mine = Library { selected: None, profiles: vec![Profile::flat("b"), Profile::flat("A")] };
+        let mine = Library::of(vec![Profile::flat("b"), Profile::flat("A")]);
         store.save(&mine).unwrap();
         let other = store.dir.join("otra");
         assert_eq!(names(&store.move_to(Some(other.clone()), &mine).unwrap().profiles), ["A", "b"]);
         assert_eq!(fs::read_dir(&other).unwrap().count(), 2);
         assert_eq!(fs::read_dir(store.dir.join("perfiles")).unwrap().count(), 2);
-        store.save(&Library { selected: None, profiles: vec![Profile::flat("solo")] }).unwrap();
+        store.save(&Library::of(vec![Profile::flat("solo")])).unwrap();
         assert_eq!(names(&store.move_to(None, &mine).unwrap().profiles), ["A", "b"]);
         assert_eq!(names(&store.move_to(Some(other), &mine).unwrap().profiles), ["solo"]);
         let blocked = store.dir.join("archivo");
@@ -447,8 +518,43 @@ mod tests {
     }
 
     #[test]
+    fn edits_wait_until_they_are_kept() {
+        let mut store = temp("borradores");
+        let mut library = Library::of(vec![Profile::flat("a"), Profile::flat("b")]);
+        store.save(&library).unwrap();
+        let louder = |name: &str, gain| {
+            let mut p = Profile::flat(name);
+            p.bands[0].gain = gain;
+            p
+        };
+        let before = library.clone();
+        library.edit(0, louder("a", 3.0));
+        store.save(&library).unwrap();
+        assert_eq!(store.read_folder().unwrap(), before.profiles);
+        assert!(library.is_edited(0) && !library.is_edited(1));
+        assert_eq!(library.visible(0), Some(&louder("a", 3.0)));
+
+        assert!(library.rename(0, "c"));
+        assert_eq!(library.visible(0), Some(&louder("c", 3.0)));
+        assert!(!library.rename(1, "c"));
+        assert!(library.rename(0, "a"));
+
+        let saved = library.keep(0);
+        store.save(&library).unwrap();
+        assert_eq!(store.read_folder().unwrap()[0], louder("a", 3.0));
+        assert!(!library.is_edited(0));
+
+        let mut undone = before;
+        undone.rebase(&saved);
+        assert_eq!((&undone.profiles[0], undone.visible(0)), (&saved, Some(&Profile::flat("a"))));
+        undone.edit(0, louder("otro", 3.0));
+        assert!(!undone.is_edited(0));
+        fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
     fn sorting_follows_the_selection() {
-        let mut library = Library { selected: Some(0), profiles: vec![Profile::flat("z"), Profile::flat("B")] };
+        let mut library = Library { selected: Some(0), ..Library::of(vec![Profile::flat("z"), Profile::flat("B")]) };
         library.sort();
         assert_eq!((names(&library.profiles), library.selected), (vec!["B", "z"], Some(1)));
     }
@@ -456,7 +562,7 @@ mod tests {
     #[test]
     fn notices_files_changed_from_the_explorer() {
         let mut store = temp("outside");
-        store.save(&Library { selected: None, profiles: vec![Profile::flat("uno")] }).unwrap();
+        store.save(&Library::of(vec![Profile::flat("uno")])).unwrap();
         let dir = store.profiles_dir();
         fs::rename(dir.join("uno.json"), dir.join("Mi web.json")).unwrap();
         assert_eq!(names(&store.changed().unwrap()), ["Mi web"]);
@@ -467,12 +573,12 @@ mod tests {
     #[test]
     fn an_unknown_file_is_never_overwritten() {
         let mut store = temp("unknown");
-        store.save(&Library { selected: None, profiles: vec![] }).unwrap();
+        store.save(&Library::of(vec![])).unwrap();
         let mut theirs = Profile::flat("uno");
         theirs.bands[0].gain = 7.0;
         let text = serde_json::to_string(&theirs).unwrap();
         fs::write(store.profiles_dir().join("uno.json"), &text).unwrap();
-        let library = Library { selected: None, profiles: vec![Profile::flat("uno")] };
+        let library = Library::of(vec![Profile::flat("uno")]);
         store.save(&library).unwrap();
         store.save(&library).unwrap();
         assert_eq!(fs::read_to_string(store.profiles_dir().join("uno.json")).unwrap(), text);

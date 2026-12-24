@@ -39,7 +39,7 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, IMAGE_ICON,
+        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HICON, IMAGE_ICON,
         KillTimer, LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
         TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_APP, WM_CLOSE, WM_DESTROY,
@@ -64,6 +64,7 @@ mod imp {
     struct Face {
         tip: String,
         auto: bool,
+        icon: u16,
         note: (String, String),
     }
 
@@ -110,17 +111,23 @@ mod imp {
         data
     }
 
+    fn small_icon(id: u16) -> HICON {
+        // SAFETY: los iconos del propio ejecutable son compartidos, no hay que liberarlos.
+        unsafe {
+            let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+            LoadImageW(GetModuleHandleW(null()), usize::from(id) as PCWSTR, IMAGE_ICON, cx, cy, LR_SHARED)
+        }
+    }
+
     fn put_icon(window: HWND) {
         let mut data = icon_data(window, NIF_ICON | NIF_MESSAGE | NIF_TIP);
         data.uCallbackMessage = FROM_ICON;
         local(|l| {
-            fill(&mut data.szTip, &l.shared.face.lock().unwrap_or_else(PoisonError::into_inner).tip);
-            // SAFETY: el recurso 1 es el icono del propio ejecutable y es compartido, no hay que liberarlo.
-            let added = unsafe {
-                let (cx, cy) = (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
-                data.hIcon = LoadImageW(GetModuleHandleW(null()), 1 as PCWSTR, IMAGE_ICON, cx, cy, LR_SHARED);
-                Shell_NotifyIconW(NIM_ADD, &data) != 0
-            };
+            let face = l.shared.face.lock().unwrap_or_else(PoisonError::into_inner);
+            fill(&mut data.szTip, &face.tip);
+            data.hIcon = small_icon(face.icon);
+            // SAFETY: los datos están completos y Windows los copia.
+            let added = unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 };
             l.shared.shown.store(added, Ordering::Relaxed);
             // Al iniciar con Windows la barra de tareas puede no estar lista.
             // SAFETY: temporizador de la ventana de este hilo.
@@ -129,10 +136,11 @@ mod imp {
     }
 
     fn update(window: HWND, note: bool) {
-        let mut data = icon_data(window, if note { NIF_TIP | NIF_INFO } else { NIF_TIP });
+        let mut data = icon_data(window, if note { NIF_TIP | NIF_INFO } else { NIF_TIP | NIF_ICON });
         local(|l| {
             let face = l.shared.face.lock().unwrap_or_else(PoisonError::into_inner);
             fill(&mut data.szTip, &face.tip);
+            data.hIcon = small_icon(face.icon);
             if note {
                 fill(&mut data.szInfoTitle, &face.note.0);
                 fill(&mut data.szInfo, &face.note.1);
@@ -212,8 +220,12 @@ mod imp {
 
     impl Tray {
         /// El icono vive en su propio hilo, para que su menú no detenga la interfaz.
-        pub fn spawn(wake: impl Fn() + Send + 'static) -> Self {
-            let shared = Arc::new(Shared { face: Mutex::default(), window: AtomicIsize::new(0), shown: AtomicBool::new(false) });
+        pub fn spawn(icon: u16, wake: impl Fn() + Send + 'static) -> Self {
+            let shared = Arc::new(Shared {
+                face: Mutex::new(Face { icon, ..Face::default() }),
+                window: AtomicIsize::new(0),
+                shown: AtomicBool::new(false),
+            });
             let (sender, asks) = channel();
             let theirs = shared.clone();
             let (ready, wait) = channel();
@@ -240,10 +252,10 @@ mod imp {
             self.asks.try_recv().ok()
         }
 
-        pub fn update(&self, tip: &str, auto: bool) {
+        pub fn update(&self, tip: &str, auto: bool, icon: u16) {
             let mut face = self.shared.face.lock().unwrap_or_else(PoisonError::into_inner);
-            if face.tip != tip || face.auto != auto {
-                (face.tip, face.auto) = (tip.to_owned(), auto);
+            if face.tip != tip || face.auto != auto || face.icon != icon {
+                (face.tip, face.auto, face.icon) = (tip.to_owned(), auto, icon);
                 drop(face);
                 self.post(UPDATE);
             }
@@ -324,7 +336,7 @@ mod imp {
     pub struct Tray;
 
     impl Tray {
-        pub fn spawn(_: impl Fn() + Send + 'static) -> Self {
+        pub fn spawn(_: u16, _: impl Fn() + Send + 'static) -> Self {
             Self
         }
 
@@ -336,7 +348,7 @@ mod imp {
             None
         }
 
-        pub fn update(&self, _: &str, _: bool) {}
+        pub fn update(&self, _: &str, _: bool, _: u16) {}
 
         pub fn notify(&self, _: &str, _: &str) {}
     }
