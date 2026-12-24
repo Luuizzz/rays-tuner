@@ -1,16 +1,19 @@
+use std::path::PathBuf;
+
 use eframe::egui::{
     self, Align2, Color32, Context, FontId, Frame, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Role, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, ViewportCommand, WidgetInfo, pos2, vec2,
 };
 use eframe::glow;
-use rays_core::{BAND_COUNT, Band, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_Q, Profile};
+use rays_core::{BAND_COUNT, Band, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_GAIN, MIN_PRE_GAIN, MIN_Q, Profile};
 use rays_hid::{Check, Command, Event, Link, Snapshot, Worker};
 
-use crate::backdrop::Backdrop;
+use crate::backdrop::{Backdrop, Look};
 use crate::curve::Curve;
-use crate::files::{Done, Files};
+use crate::files::{Done, Files, reveal};
 use crate::motion::{SNAPPY, SOFT, Spring, smoothstep};
-use crate::store::{Library, Store};
+use crate::settings::{Action, Settings};
+use crate::store::{Library, Store, file_stem};
 use crate::theme::{self, DANGER, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
 use crate::widgets::{
     Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, primary_button, switch, text_button,
@@ -19,8 +22,11 @@ use crate::window::{self, TITLEBAR};
 
 const SIDEBAR: f32 = 236.0;
 const MARGIN: f32 = 28.0;
+/// Con más perfiles que estos aparece el buscador.
+const SEARCH_FROM: usize = 7;
 const UNDO_LIMIT: usize = 60;
 const SAVE_DELAY: f64 = 0.6;
+pub const MIN_SIZE: egui::Vec2 = vec2(960.0, 640.0);
 const TOAST_TIME: f64 = 4.0;
 
 /// Relación entre lo que se ve y lo que suena en los auriculares.
@@ -47,24 +53,28 @@ struct Motion {
     bands: [[Spring; 3]; BAND_COUNT],
     pre_gain: Spring,
     tilt: Spring,
+    /// Color principal y secundario, componente a componente.
+    colors: [[Spring; 3]; 2],
     row: Spring,
     pill: Spring,
     toast: Spring,
 }
 
 impl Motion {
-    fn at(profile: &Profile) -> Self {
+    fn at(profile: &Profile, settings: &Settings) -> Self {
+        let tilt = theme::tilt(profile);
         Self {
             bands: profile.bands.map(|b| parameters(&b).map(Spring::at)),
             pre_gain: Spring::at(profile.effective_pre_gain()),
-            tilt: Spring::at(theme::tilt(profile)),
+            tilt: Spring::at(tilt),
+            colors: [settings.accent(tilt), settings.second(tilt)].map(|c| channels(c).map(Spring::at)),
             row: Spring::at(-1.0),
             pill: Spring::at(0.0),
             toast: Spring::at(0.0),
         }
     }
 
-    fn step(&mut self, profile: &Profile, dt: f32, hold: bool) -> bool {
+    fn step(&mut self, profile: &Profile, settings: &Settings, dt: f32, hold: bool) -> bool {
         let mut moving = false;
         for (springs, band) in self.bands.iter_mut().zip(&profile.bands) {
             for (spring, target) in springs.iter_mut().zip(parameters(band)) {
@@ -76,7 +86,21 @@ impl Motion {
             }
         }
         moving |= self.pre_gain.step(profile.effective_pre_gain(), dt, SNAPPY);
-        moving | self.tilt.step(theme::tilt(profile), dt, SOFT / 2.0)
+        moving |= self.tilt.step(theme::tilt(profile), dt, SOFT / 2.0);
+        let tilt = self.tilt.value;
+        for (springs, color) in self.colors.iter_mut().zip([settings.accent(tilt), settings.second(tilt)]) {
+            for (spring, target) in springs.iter_mut().zip(channels(color)) {
+                moving |= spring.step(target, dt, SNAPPY);
+            }
+        }
+        moving
+    }
+
+    fn colors(&self) -> [Color32; 2] {
+        self.colors.map(|c| {
+            let [r, g, b] = c.map(|v| (v.value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            Color32::from_rgb(r, g, b)
+        })
     }
 
     fn profile(&self, real: &Profile) -> Profile {
@@ -88,12 +112,21 @@ impl Motion {
     }
 }
 
+fn channels(color: Color32) -> [f32; 3] {
+    [color.r(), color.g(), color.b()].map(|v| f32::from(v) / 255.0)
+}
+
 /// Frecuencia y Q se animan en escala logarítmica, como se perciben.
 fn parameters(band: &Band) -> [f32; 3] {
     [band.freq.ln(), band.gain, band.q.ln()]
 }
 
 pub struct RaysApp {
+    settings: Settings,
+    settings_open: bool,
+    settings_changed: Option<f64>,
+    /// Tamaño de interfaz con el que se fijó el mínimo de la ventana.
+    sized_for: f32,
     store: Store,
     files: Files,
     worker: Worker,
@@ -109,6 +142,10 @@ pub struct RaysApp {
     device: Option<Profile>,
     library: Library,
     undo: Vec<Library>,
+    redo: Vec<Library>,
+    /// Suena sin ecualizar, para comparar.
+    comparing: bool,
+    search: String,
     editing: bool,
     dirty_since: Option<f64>,
     band: usize,
@@ -116,14 +153,15 @@ pub struct RaysApp {
     toast: Option<Toast>,
     clock: f32,
     last_active: f64,
+    focused: bool,
 }
 
 impl RaysApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, simulate: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, simulate: bool, dir: PathBuf, settings: Settings) -> Self {
         theme::install(&cc.egui_ctx);
         window::round_corners(cc);
-        let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
-        let store = Store::new(dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned()));
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut store = Store::new(dir, settings.profiles_dir.clone());
         let (library, warning) = store.load();
         let ctx = cc.egui_ctx.clone();
         let start = library.selected.and_then(|i| library.profiles.get(i)).cloned().unwrap_or_else(|| Profile::flat(""));
@@ -140,13 +178,21 @@ impl RaysApp {
             device: None,
             library,
             undo: Vec::new(),
+            redo: Vec::new(),
+            comparing: false,
+            search: String::new(),
             editing: false,
             dirty_since: None,
             band: 0,
-            motion: Motion::at(&start),
+            motion: Motion::at(&start, &settings),
+            settings,
+            settings_open: false,
+            settings_changed: None,
+            sized_for: 1.0,
             toast: warning.map(|text| Toast { text, color: WARN, since: 0.0 }),
             clock: 0.0,
             last_active: 0.0,
+            focused: true,
         }
     }
 
@@ -167,6 +213,7 @@ impl RaysApp {
     }
 
     fn remember(&mut self) {
+        self.redo.clear();
         self.undo.push(self.library.clone());
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
@@ -179,12 +226,17 @@ impl RaysApp {
 
     fn select(&mut self, ctx: &Context, selected: Option<usize>) {
         self.library.selected = selected;
+        (self.settings_open, self.comparing) = (false, false);
         self.touch(ctx);
     }
 
     fn add(&mut self, ctx: &Context, mut profile: Profile) {
         self.remember();
-        let base = profile.name.clone();
+        // «Graves 2» duplicado da «Graves 3», no «Graves 2 2».
+        let base = match profile.name.rsplit_once(' ') {
+            Some((base, n)) if n.parse::<u16>().is_ok() && !base.is_empty() => base.to_owned(),
+            _ => profile.name.clone(),
+        };
         let mut n = 2;
         while self.library.profiles.iter().any(|p| p.name == profile.name) {
             profile.name = format!("{base} {n}");
@@ -192,10 +244,12 @@ impl RaysApp {
         }
         self.library.profiles.push(profile);
         self.select(ctx, Some(self.library.profiles.len() - 1));
+        self.library.sort();
     }
 
     /// Aplica una edición. Un arrastre completo cuenta como un solo paso de deshacer.
     fn commit(&mut self, ctx: &Context, draft: Profile) {
+        self.comparing = false;
         match self.library.selected {
             Some(i) => {
                 if !self.editing {
@@ -214,8 +268,64 @@ impl RaysApp {
 
     fn undo(&mut self, ctx: &Context) {
         if let Some(previous) = self.undo.pop() {
-            self.library = previous;
+            self.redo.push(std::mem::replace(&mut self.library, previous));
             self.touch(ctx);
+        }
+    }
+
+    fn redo(&mut self, ctx: &Context) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.library, next));
+            self.touch(ctx);
+        }
+    }
+
+    fn save_device_as(&mut self, ctx: &Context) {
+        if self.snapshot().is_some_and(|s| s.copy_blocker().is_none()) {
+            self.save_as(ctx, Profile { name: "Mi preset".into(), ..self.current() });
+        }
+    }
+
+    /// Suena la vista previa del perfil, comprobada y con respaldo.
+    fn ready_to_store(&self) -> bool {
+        let sound = self.output == Output::Previewing && self.check.problem.is_none() && !self.comparing;
+        sound && self.backed_up && self.library.selected.is_some() && self.current().rejected().is_empty()
+    }
+
+    fn store_in_rays(&mut self) {
+        if self.ready_to_store() {
+            self.output = Output::Storing;
+            self.worker.send(Command::Save);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &Context) {
+        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        // Con Mayús primero: si no, Ctrl+Z se llevaría también Ctrl+Mayús+Z.
+        if pressed(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || pressed(Modifiers::COMMAND, Key::Y) {
+            self.redo(ctx);
+        }
+        if pressed(Modifiers::COMMAND, Key::Z) {
+            self.undo(ctx);
+        }
+        if pressed(Modifiers::COMMAND, Key::N) {
+            self.add(ctx, Profile::flat("Nuevo perfil"));
+        }
+        if pressed(Modifiers::COMMAND, Key::D) {
+            self.add(ctx, self.current());
+        }
+        if pressed(Modifiers::COMMAND, Key::B) && self.can_write() {
+            self.comparing = !self.comparing;
+        }
+        if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.settings_open = !self.settings_open;
+        }
+        if pressed(Modifiers::COMMAND, Key::S) {
+            if self.library.selected.is_none() {
+                self.save_device_as(ctx);
+            } else {
+                self.store_in_rays();
+            }
         }
     }
 
@@ -224,6 +334,104 @@ impl RaysApp {
         if let Err(e) = self.store.save(&self.library) {
             self.say(ctx, format!("No pude guardar tus perfiles: {e}"), DANGER);
         }
+    }
+
+    /// Al volver a la ventana, recoge lo que haya cambiado en la carpeta o en los auriculares.
+    fn catch_up(&mut self, ctx: &Context) {
+        if self.dirty_since.is_some() {
+            self.save_now(ctx);
+        } else if let Some(profiles) = self.store.changed() {
+            let name = self.library.selected.map(|i| self.library.profiles[i].name.clone());
+            self.library.selected = name.and_then(|name| profiles.iter().position(|p| p.name == name));
+            self.library.profiles = profiles;
+            self.undo.clear();
+            self.redo.clear();
+        }
+        self.worker.send(Command::Sync);
+    }
+
+    fn act(&mut self, ctx: &Context, action: Action) {
+        let shown = match action {
+            Action::PickFolder => return self.files.pick_folder(ctx, self.store.profiles_dir()),
+            Action::DefaultFolder => return self.change_folder(ctx, None),
+            Action::OpenProfiles => reveal(&self.store.profiles_dir()),
+            Action::OpenData => reveal(self.store.dir()),
+        };
+        if let Err(e) = shown {
+            self.say(ctx, format!("No pude abrir la carpeta: {e}"), DANGER);
+        }
+    }
+
+    fn change_folder(&mut self, ctx: &Context, folder: Option<PathBuf>) {
+        if folder.as_ref() == Some(&self.store.profiles_dir()) {
+            return;
+        }
+        self.save_now(ctx);
+        match self.store.move_to(folder.clone(), &self.library) {
+            Ok(library) => {
+                self.library = library;
+                self.undo.clear();
+                self.redo.clear();
+                self.settings.profiles_dir = folder;
+                self.save_settings(ctx);
+                self.say(ctx, format!("Tus perfiles ahora están en {}", self.store.profiles_dir().display()), OK);
+            }
+            Err(e) => self.say(ctx, format!("No pude usar esa carpeta: {e}"), DANGER),
+        }
+    }
+
+    fn save_settings(&mut self, ctx: &Context) {
+        self.settings_changed = None;
+        if let Err(e) = self.settings.save(self.store.dir()) {
+            self.say(ctx, format!("No pude guardar los ajustes: {e}"), DANGER);
+        }
+    }
+
+    /// Ajusta el tamaño de la interfaz, sin pasar de lo que cabe en la pantalla.
+    fn fit_zoom(&mut self, ctx: &Context) {
+        let now = ctx.zoom_factor();
+        let (screen, inner) = ctx.input(|i| (i.viewport().monitor_size, i.viewport_rect().size()));
+        let limit =
+            screen.filter(|s| s.x > 1.0).map_or(f32::MAX, |s| (s.x * now / MIN_SIZE.x).min((s.y * now - 48.0) / MIN_SIZE.y));
+        let zoom = self.settings.zoom.min(limit).max(0.5);
+        if (zoom - now).abs() > 0.004 {
+            ctx.set_zoom_factor(zoom);
+        } else if self.sized_for != now {
+            // Un fotograma después, cuando las medidas ya usan el tamaño nuevo.
+            self.sized_for = now;
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(MIN_SIZE));
+            let needed = inner.max(MIN_SIZE);
+            if needed != inner {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(needed));
+            }
+        }
+    }
+
+    /// Abre el diálogo de guardar en la carpeta de perfiles.
+    fn save_as(&mut self, ctx: &Context, profile: Profile) {
+        self.files.save(ctx, profile, self.store.profiles_dir());
+    }
+
+    /// Un perfil guardado en la carpeta aparece en la lista. En otro sitio es solo una copia.
+    fn saved_as(&mut self, ctx: &Context, path: &std::path::Path, profile: Profile) {
+        let same_dir = path.parent().and_then(|p| p.canonicalize().ok()) == self.store.profiles_dir().canonicalize().ok();
+        if !same_dir || path.extension().is_none_or(|e| !e.eq_ignore_ascii_case("json")) {
+            self.say(ctx, format!("Guardé una copia en {}", path.display()), OK);
+            return;
+        }
+        self.remember();
+        let key = |name: &str| file_stem(name).to_lowercase();
+        let wanted = key(&profile.name);
+        let text = format!("Guardé «{}» en tus perfiles", profile.name);
+        let at = self.library.profiles.iter().position(|p| key(&p.name) == wanted).unwrap_or_else(|| {
+            self.library.profiles.push(profile.clone());
+            self.library.profiles.len() - 1
+        });
+        self.library.profiles[at] = profile;
+        self.select(ctx, Some(at));
+        self.library.sort();
+        self.save_now(ctx);
+        self.say(ctx, text, OK);
     }
 
     /// Toma como referencia lo guardado en los auriculares y lo respalda en disco.
@@ -246,12 +454,26 @@ impl RaysApp {
         self.snapshot().is_some_and(|s| s.write_blocker().is_none())
     }
 
+    /// Los auriculares ya tienen guardado este perfil, con los redondeos del DSP.
+    fn is_saved(&self, profile: &Profile) -> bool {
+        let same_gain = |d: &Profile| (d.pre_gain - profile.effective_pre_gain()).abs() < 0.005;
+        let custom = self.snapshot().is_some_and(|s| s.copy_blocker().is_none());
+        custom && self.device.as_ref().is_some_and(|d| same_gain(d) && d.bands == profile.bands.map(Band::quantized))
+    }
+
     /// Hace que suene lo que se ve. No toca la memoria de los auriculares.
     fn follow(&mut self) {
         if !self.can_write() || self.output == Output::Storing {
             return;
         }
-        let wanted = self.library.selected.map(|_| self.current());
+        let wanted = if self.comparing {
+            // Con el mismo pre-gain, para que solo cambie la ecualización y no el volumen.
+            let pre_gain = self.current().effective_pre_gain();
+            Some(Profile { pre_gain, auto_pre_gain: false, ..Profile::flat("") })
+        } else {
+            self.library.selected.map(|_| self.current())
+        };
+        let wanted = wanted.filter(|p| !self.is_saved(p));
         match (&wanted, &self.sent) {
             (None, None) => {}
             (None, Some(_)) => {
@@ -275,6 +497,7 @@ impl RaysApp {
         for event in events {
             match event {
                 Event::Link(link) => {
+                    self.comparing = false;
                     if let Link::Ready { snapshot, simulated } = &link {
                         self.adopt(ctx, snapshot, *simulated);
                         // Al conectar se muestra lo que suena de verdad.
@@ -297,6 +520,17 @@ impl RaysApp {
                         self.check = check;
                     }
                 }
+                Event::Changed(snapshot) => {
+                    if let Link::Ready { snapshot: old, simulated } = &mut self.link {
+                        *old = snapshot.clone();
+                        let simulated = *simulated;
+                        self.adopt(ctx, &snapshot, simulated);
+                    }
+                    if self.output == Output::Saved {
+                        (self.library.selected, self.sent) = (None, None);
+                        self.say(ctx, "Tus Rays cambiaron desde otro programa. Ya ves lo que tienen ahora", OK);
+                    }
+                }
                 Event::Saved(snapshot) => {
                     if let Link::Ready { snapshot: old, simulated } = &mut self.link {
                         *old = snapshot.clone();
@@ -309,6 +543,7 @@ impl RaysApp {
                     self.say(ctx, "Guardado en la memoria de tus Rays", OK);
                 }
                 Event::WriteFailed(e) => {
+                    self.comparing = false;
                     self.output = Output::Saved;
                     self.library.selected = None;
                     self.sent = None;
@@ -325,11 +560,9 @@ impl RaysApp {
                     self.say(ctx, text, OK);
                 }
                 Done::Imported(Err(e)) => self.say(ctx, e, DANGER),
-                Done::Exported(Ok(path)) => {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    self.say(ctx, format!("Exporté {name}"), OK);
-                }
-                Done::Exported(Err(e)) => self.say(ctx, format!("No pude exportar: {e}"), DANGER),
+                Done::Exported(Ok((path, profile))) => self.saved_as(ctx, &path, profile),
+                Done::Folder(path) => self.change_folder(ctx, Some(path)),
+                Done::Exported(Err(e)) => self.say(ctx, format!("No pude guardar el archivo: {e}"), DANGER),
             }
         }
         for file in ctx.input(|i| i.raw.dropped_files.clone()) {
@@ -345,16 +578,33 @@ impl RaysApp {
         paint.text(area.min + vec2(46.0, 26.0), Align2::LEFT_CENTER, "Rays Tuner", theme::semibold(15.0), TEXT);
 
         let card = Rect::from_min_max(pos2(area.left() + 12.0, area.bottom() - 116.0), area.max - vec2(12.0, 12.0));
-        let body = Rect::from_min_max(area.min + vec2(12.0, 62.0), pos2(area.right() - 12.0, card.top() - 10.0));
+        let body = Rect::from_min_max(area.min + vec2(12.0, 62.0), pos2(area.right() - 12.0, card.top() - 54.0));
         let mut moving = false;
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let origin = ui.cursor().top();
             let slot = ui.painter().add(egui::Shape::Noop);
-            let target = self.library.selected.map_or(0.0, |i| 86.0 + i as f32 * 38.0);
+            let searching = self.library.profiles.len() > SEARCH_FROM;
+            if !searching {
+                self.search.clear();
+            }
+            let query = self.search.trim().to_lowercase();
+            let visible: Vec<usize> = (0..self.library.profiles.len())
+                .filter(|i| self.library.profiles[*i].name.to_lowercase().contains(&query))
+                .collect();
+            let list_top = if searching { 126.0 } else { 86.0 };
+            let position = self.library.selected.map(|i| visible.iter().position(|v| *v == i));
+            let target = position.map_or(0.0, |at| list_top + at.unwrap_or(0) as f32 * 38.0);
 
-            let device_accent = self.device.as_ref().map(|d| theme::accent(theme::tilt(d)));
-            if row(ui, "Mis Rays", icon::HEADPHONES, device_accent, self.library.selected.is_none(), self.device.is_some()) {
+            let device_accent = self.device.as_ref().map(|d| self.settings.accent(theme::tilt(d)));
+            if row(
+                ui,
+                "Mis Rays",
+                icon::HEADPHONES,
+                device_accent,
+                !self.settings_open && self.library.selected.is_none(),
+                self.device.is_some(),
+            ) {
                 self.select(ui.ctx(), None);
             }
             ui.add_space(12.0);
@@ -364,26 +614,39 @@ impl RaysApp {
             ui.scope_builder(UiBuilder::new().max_rect(tools).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icon_button(ui, icon::IMPORT, "Importar AutoEQ o perfil", true).clicked() {
-                    self.files.pick(ui.ctx());
+                    self.files.pick(ui.ctx(), self.store.profiles_dir());
                 }
                 if icon_button(ui, icon::PLUS, "Nuevo perfil", true).clicked() {
                     self.add(ui.ctx(), Profile::flat("Nuevo perfil"));
                 }
             });
             ui.add_space(2.0);
+            if searching {
+                let (field, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                ui.painter().rect_filled(field, 9.0, Color32::from_black_alpha(70));
+                let glass = field.left_center() + vec2(19.0, 0.0);
+                ui.painter().text(glass, Align2::CENTER_CENTER, icon::SEARCH, theme::icons(14.0), TEXT_3);
+                let inner = Rect::from_min_max(field.min + vec2(38.0, 7.0), field.max - vec2(8.0, 6.0));
+                let edit = TextEdit::singleline(&mut self.search).font(theme::regular(13.0)).frame(Frame::NONE);
+                let edit = edit.hint_text("Buscar").margin(egui::Margin::ZERO).desired_width(inner.width());
+                let response = ui.new_child(UiBuilder::new().max_rect(inner)).add(edit.id(Id::unique("search")));
+                response.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Buscar perfil"));
+                ui.add_space(6.0);
+            }
 
             let mut clicked = None;
             let mut scrolled = 0.0;
-            let list = ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let list = ScrollArea::vertical().id_salt("perfiles").auto_shrink([false, false]).show(ui, |ui| {
                 scrolled = ui.min_rect().top();
-                for (i, p) in self.library.profiles.iter().enumerate() {
+                for i in visible {
+                    let p = &self.library.profiles[i];
                     ui.push_id(i, |ui| {
                         if row(
                             ui,
                             &p.name,
                             icon::PROFILE,
-                            Some(theme::accent(theme::tilt(p))),
-                            self.library.selected == Some(i),
+                            Some(self.settings.accent(theme::tilt(p))),
+                            !self.settings_open && self.library.selected == Some(i),
                             true,
                         ) {
                             clicked = Some(i);
@@ -400,13 +663,22 @@ impl RaysApp {
             }
             moving = self.motion.row.step(target, dt, SNAPPY);
             let scroll = scrolled - list.inner_rect.top();
-            let in_list = smoothstep(0.0, 86.0, self.motion.row.value);
+            let in_list = smoothstep(0.0, list_top, self.motion.row.value);
             let y = origin + self.motion.row.value + scroll * in_list;
             let marker = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 36.0));
             let limit = if self.library.selected.is_some() && !moving { list.inner_rect } else { body };
             let marker = marker.intersect(limit);
-            if marker.is_positive() {
+            if marker.is_positive() && !self.settings_open && position != Some(None) {
                 ui.painter().set(slot, egui::Shape::rect_filled(marker, 9.0, white(0.11)));
+            }
+        });
+        let bottom = Rect::from_min_max(pos2(body.left(), card.top() - 46.0), pos2(body.right(), card.top() - 10.0));
+        ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
+            if self.settings_open {
+                ui.painter().rect_filled(bottom, 9.0, white(0.11));
+            }
+            if row(ui, "Ajustes", icon::SETTINGS, Some(TEXT_2), self.settings_open, true) {
+                self.settings_open = !self.settings_open;
             }
         });
         self.device_card(ui, card);
@@ -452,7 +724,7 @@ impl RaysApp {
 
     fn header(&mut self, ui: &mut Ui, area: Rect, draft: &mut Profile, rejected: &[(usize, rays_core::OutOfRange)]) {
         let on_device = self.library.selected.is_none();
-        let tools = Rect::from_min_max(pos2(area.right() - 184.0, area.top()), pos2(area.right(), area.top() + 36.0));
+        let tools = Rect::from_min_max(pos2(area.right() - 256.0, area.top()), pos2(area.right(), area.top() + 36.0));
         let title = Rect::from_min_max(area.min, pos2(tools.left() - 12.0, area.top() + 38.0));
         if on_device {
             ui.painter().text(title.left_center() - vec2(0.0, 3.0), Align2::LEFT_CENTER, "Mis Rays", theme::semibold(27.0), TEXT);
@@ -466,13 +738,19 @@ impl RaysApp {
 
         let (text, color, help) = if let Some((i, why)) = rejected.first() {
             (format!("La banda {} no cabe en el DSP. Baja su ganancia o sube su Q", i + 1), DANGER, why.to_string())
+        } else if self.comparing {
+            let help = "Usa el mismo pre-gain que tu perfil, para comparar a igual nivel".to_owned();
+            ("Comparando: ahora suena sin ecualizar".to_owned(), WARN, help)
         } else if let (true, Some(s)) = (on_device, self.snapshot()) {
             let n = s.verified_bands();
             let worst =
                 s.worst_deviation_db().map_or("hay una banda ilegible".to_owned(), |d| format!("diferencia máxima {d:.3} dB"));
             let color = if n == BAND_COUNT { TEXT_2 } else { WARN };
-            let text = format!("Preset {}. {n} de {BAND_COUNT} bandas coinciden con nuestro cálculo ({worst})", s.preset_name());
-            (text, color, "Recalculamos cada banda y la comparamos con la que guarda el DSP".into())
+            let text = match s.copy_blocker() {
+                Some(why) => format!("Preset {}: {why}", s.preset_name()),
+                None => format!("{}. {n} de {BAND_COUNT} bandas comprobadas", s.preset_name()),
+            };
+            (text, color, format!("Recalculamos cada banda y la comparamos con la que guarda el DSP: {worst}"))
         } else if let Some(why) = self.snapshot().and_then(Snapshot::write_blocker) {
             (format!("No puedo enviarlo a tus Rays: {why}"), WARN, String::new())
         } else if let (Output::Previewing, Some(problem)) = (self.output, &self.check.problem) {
@@ -484,12 +762,16 @@ impl RaysApp {
                 Output::Storing => "Guardando, no desconectes los auriculares",
                 Output::Saved => "Guardado en la memoria de tus Rays",
             };
-            (text.to_owned(), TEXT_2, "Elige «Mis Rays» para volver a lo que tienes guardado".into())
+            let help = if self.output == Output::Previewing && !self.check.detail.is_empty() {
+                format!("Diferencias sin importancia al releer:\n{}", self.check.detail)
+            } else {
+                "Elige «Mis Rays» para volver a lo que tienes guardado".into()
+            };
+            (text.to_owned(), TEXT_2, help)
         } else {
-            ("Perfil guardado en este equipo".to_owned(), TEXT_2, self.store.dir().display().to_string())
+            ("Perfil guardado en este equipo".to_owned(), TEXT_2, self.store.profiles_dir().display().to_string())
         };
-        let line =
-            Rect::from_min_size(area.min + vec2(0.0, 42.0), vec2(area.width() - if on_device { 0.0 } else { 330.0 }, 18.0));
+        let line = Rect::from_min_size(area.min + vec2(0.0, 42.0), vec2(area.width() - 330.0, 18.0));
         ui.scope_builder(UiBuilder::new().max_rect(line), |ui| {
             let label = egui::Label::new(egui::RichText::new(text).font(theme::regular(13.0)).color(color)).truncate();
             let response = ui.add(label);
@@ -497,19 +779,25 @@ impl RaysApp {
                 response.on_hover_text(help);
             }
         });
+        if let (true, Some(blocker)) = (on_device, self.snapshot().map(Snapshot::copy_blocker)) {
+            let at = Rect::from_min_max(pos2(area.right() - 320.0, area.top() + 38.0), pos2(area.right(), area.top() + 70.0));
+            ui.scope_builder(UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                if primary_button(ui, icon::SAVE, "Guardar como perfil", blocker.is_none()).clicked() {
+                    self.save_device_as(ui.ctx());
+                }
+            });
+        }
         if !on_device && self.can_write() {
             let actions =
                 Rect::from_min_max(pos2(area.right() - 320.0, area.top() + 38.0), pos2(area.right(), area.top() + 70.0));
             ui.scope_builder(UiBuilder::new().max_rect(actions).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                let ready = self.output == Output::Previewing && self.backed_up && rejected.is_empty();
-                if ready && self.check.problem.is_some() {
+                if self.output == Output::Previewing && self.check.problem.is_some() {
                     if text_button(ui, icon::COPY, "Copiar diagnóstico").clicked() {
                         ui.ctx().copy_text(self.check.detail.clone());
                         self.say(ui.ctx(), "Diagnóstico copiado", OK);
                     }
-                } else if primary_button(ui, icon::SAVE, "Guardar en los Rays", ready).clicked() {
-                    self.output = Output::Storing;
-                    self.worker.send(Command::Save);
+                } else if primary_button(ui, icon::SAVE, "Guardar en los Rays", self.ready_to_store()).clicked() {
+                    self.store_in_rays();
                 }
                 if self.output != Output::Saved && text_button(ui, icon::UNDO, "Descartar").clicked() {
                     self.select(ui.ctx(), None);
@@ -522,14 +810,26 @@ impl RaysApp {
             if !on_device && icon_button(ui, icon::TRASH, "Eliminar perfil", true).clicked() {
                 self.delete(ui.ctx());
             }
-            if icon_button(ui, icon::EXPORT, "Exportar", true).clicked() {
-                self.files.export(ui.ctx(), self.current());
+            if icon_button(ui, icon::EXPORT, "Guardar una copia", true).clicked() {
+                self.save_as(ui.ctx(), self.current());
             }
             if icon_button(ui, icon::COPY, "Duplicar", true).clicked() {
                 self.add(ui.ctx(), self.current());
             }
             if !on_device && icon_button(ui, icon::RESET, "Poner todas las ganancias a cero", true).clicked() {
                 draft.bands.iter_mut().for_each(|b| b.gain = 0.0);
+            }
+            let label =
+                if self.comparing { "Volver a tu sonido (Ctrl+B)" } else { "Comparar con el sonido sin ecualizar (Ctrl+B)" };
+            let compare = icon_button(ui, icon::COMPARE, label, self.can_write() && rejected.is_empty());
+            if self.comparing {
+                ui.painter().rect_stroke(compare.rect, 8.0, Stroke::new(1.5, WARN), StrokeKind::Inside);
+            }
+            if compare.clicked() {
+                self.comparing = !self.comparing;
+            }
+            if icon_button(ui, icon::REDO, "Rehacer (Ctrl+Y)", !self.redo.is_empty()).clicked() {
+                self.redo(ui.ctx());
             }
             if icon_button(ui, icon::UNDO, "Deshacer (Ctrl+Z)", !self.undo.is_empty()).clicked() {
                 self.undo(ui.ctx());
@@ -609,6 +909,7 @@ impl RaysApp {
                 range: MIN_FREQ..=MAX_FREQ,
                 log: true,
                 bipolar: false,
+                hues: false,
                 enabled: on,
                 format: format_hz,
                 parse: parse_hz,
@@ -618,9 +919,10 @@ impl RaysApp {
         inside(ui, at(1.0), &mut |ui| {
             let knob = Knob {
                 label: "Ganancia",
-                range: -MAX_GAIN..=MAX_GAIN,
+                range: MIN_GAIN..=MAX_GAIN,
                 log: false,
                 bipolar: true,
+                hues: false,
                 enabled: on,
                 format: format_db,
                 parse: parse_number,
@@ -633,6 +935,7 @@ impl RaysApp {
                 range: MIN_Q..=MAX_Q,
                 log: true,
                 bipolar: false,
+                hues: false,
                 enabled: on,
                 format: |v| format!("{v:.2}"),
                 parse: parse_number,
@@ -647,9 +950,10 @@ impl RaysApp {
         inside(ui, at(3.0), &mut |ui| {
             let knob = Knob {
                 label: "Pre-gain",
-                range: -12.0..=0.0,
+                range: MIN_PRE_GAIN..=0.0,
                 log: false,
                 bipolar: false,
+                hues: false,
                 enabled: !auto,
                 format: format_db,
                 parse: parse_number,
@@ -738,9 +1042,18 @@ impl eframe::App for RaysApp {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.receive(ctx);
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-            self.undo(ctx);
+        self.fit_zoom(ctx);
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.catch_up(ctx);
         }
+        self.focused = focused;
+        let free = ctx.input(|i| i.viewport().maximized != Some(true) && i.viewport().minimized != Some(true));
+        if free {
+            let size = ctx.viewport_rect().size() * ctx.zoom_factor();
+            self.settings.window = [size.x.round(), size.y.round()];
+        }
+        self.shortcuts(ctx);
 
         let (now, dt, focused, busy, held) = ctx.input(|i| {
             let busy = i.pointer.is_moving() || i.pointer.any_down() || i.smooth_scroll_delta() != egui::Vec2::ZERO;
@@ -750,15 +1063,20 @@ impl eframe::App for RaysApp {
             self.last_active = now;
         }
         // El fondo fluye mientras se usa la app y se detiene poco a poco al dejarla quieta.
-        let drift = if focused { 1.0 - smoothstep(5.0, 9.0, (now - self.last_active) as f32) } else { 0.0 };
-        self.clock += dt * drift;
+        let still = self.settings.reduce_motion || self.settings.speed == 0.0;
+        let drift = if focused && !still { 1.0 - smoothstep(5.0, 9.0, (now - self.last_active) as f32) } else { 0.0 };
+        self.clock += dt * drift * self.settings.speed;
+        // Con un paso tan largo los muelles llegan a su destino en un solo fotograma.
+        let dt = if self.settings.reduce_motion { 1.0 } else { dt };
 
         let current = self.current();
-        let mut moving = self.motion.step(&current, dt, held && self.editing);
-        let accent = theme::accent(self.motion.tilt.value);
+        let mut moving = self.motion.step(&current, &self.settings, dt, held && self.editing);
+        let colors = self.motion.colors();
+        let accent = colors[0];
         let screen = ui.max_rect();
         ui.painter().rect_filled(screen, 0.0, theme::BASE);
-        if let Some(callback) = self.backdrop.paint(screen, self.clock, accent) {
+        let look = Look { time: self.clock, colors, glow: self.settings.glow, light: self.settings.light };
+        if let Some(callback) = self.backdrop.paint(screen, look) {
             ui.painter().add(callback);
         }
 
@@ -774,23 +1092,39 @@ impl eframe::App for RaysApp {
             pos2(screen.left() + SIDEBAR + MARGIN, screen.top() + TITLEBAR + 4.0),
             screen.max - vec2(MARGIN, 22.0),
         );
-        self.header(ui, Rect::from_min_size(main.min, vec2(main.width(), 72.0)), &mut draft, &rejected);
+        if self.settings_open {
+            let before = self.settings.clone();
+            let action = self.settings.show(ui, main, colors, &self.store.profiles_dir());
+            if let Some(action) = action {
+                self.act(ctx, action);
+            }
+            if self.settings != before {
+                self.settings_changed = Some(now);
+                moving = true;
+            }
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.settings_open = false;
+                moving = true;
+            }
+        } else {
+            self.header(ui, Rect::from_min_size(main.min, vec2(main.width(), 72.0)), &mut draft, &rejected);
 
-        let inspector = Rect::from_min_max(pos2(main.left(), main.bottom() - 80.0), main.max);
-        let pills = Rect::from_min_max(pos2(main.left(), inspector.top() - 60.0), pos2(main.right(), inspector.top() - 20.0));
-        let graph = Rect::from_min_max(pos2(main.left(), main.top() + 80.0), pos2(main.right(), pills.top() - 16.0));
-        ui.painter().rect_filled(graph, 16.0, Color32::from_black_alpha(72));
-        ui.painter().rect_stroke(graph, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
-        Curve { profile: &mut draft, shown: &shown, selected: &mut self.band, accent, rejected: &bad }.show(ui, graph);
-        moving |= self.pills(ui, pills, &draft, &bad, dt);
-        self.inspector(ui, inspector, &mut draft, accent);
+            let inspector = Rect::from_min_max(pos2(main.left(), main.bottom() - 80.0), main.max);
+            let pills = Rect::from_min_max(pos2(main.left(), inspector.top() - 60.0), pos2(main.right(), inspector.top() - 20.0));
+            let graph = Rect::from_min_max(pos2(main.left(), main.top() + 80.0), pos2(main.right(), pills.top() - 16.0));
+            ui.painter().rect_filled(graph, 16.0, Color32::from_black_alpha(72));
+            ui.painter().rect_stroke(graph, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
+            Curve { profile: &mut draft, shown: &shown, selected: &mut self.band, accent, rejected: &bad }.show(ui, graph);
+            moving |= self.pills(ui, pills, &draft, &bad, dt);
+            self.inspector(ui, inspector, &mut draft, accent);
 
-        // Si la selección cambió en este fotograma, el borrador pertenece al perfil anterior.
-        if self.library.selected == before.0 && self.current() == before.1 && draft != before.1 {
-            self.commit(ctx, draft);
-            moving = true;
-        } else if !held {
-            self.editing = false;
+            // Si la selección cambió en este fotograma, el borrador pertenece al perfil anterior.
+            if self.library.selected == before.0 && self.current() == before.1 && draft != before.1 {
+                self.commit(ctx, draft);
+                moving = true;
+            } else if !held {
+                self.editing = false;
+            }
         }
         if self.current() != current {
             moving = true;
@@ -799,6 +1133,13 @@ impl eframe::App for RaysApp {
         moving |= self.overlay(ui, dt);
         window::resize_edges(ui);
 
+        if let Some(since) = self.settings_changed {
+            if now - since >= SAVE_DELAY && !held {
+                self.save_settings(ctx);
+            } else {
+                ctx.request_repaint_after_secs(SAVE_DELAY as f32);
+            }
+        }
         if let Some(since) = self.dirty_since {
             if now - since >= SAVE_DELAY && !held {
                 self.save_now(ctx);
@@ -815,6 +1156,9 @@ impl eframe::App for RaysApp {
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.worker.stop();
+        if let Err(e) = self.settings.save(self.store.dir()) {
+            eprintln!("No pude guardar los ajustes: {e}");
+        }
         if self.dirty_since.is_some()
             && let Err(e) = self.store.save(&self.library)
         {

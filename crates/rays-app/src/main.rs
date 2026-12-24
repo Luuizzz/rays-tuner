@@ -5,6 +5,7 @@ mod backdrop;
 mod curve;
 mod files;
 mod motion;
+mod settings;
 mod store;
 mod theme;
 mod widgets;
@@ -13,16 +14,23 @@ mod window;
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result {
+    let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
+    let dir = dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned());
+    let settings = settings::Settings::load(&dir);
     let simulate = std::env::args().any(|a| a == "--simulado");
     let viewport = ViewportBuilder::default()
         .with_title("Rays Tuner")
         .with_app_id("rays-tuner")
-        .with_inner_size([1120.0, 720.0])
-        .with_min_inner_size([960.0, 640.0])
+        .with_inner_size(settings.window)
+        .with_min_inner_size(app::MIN_SIZE)
         .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("icono incluido"))
         .with_decorations(false);
     let options = eframe::NativeOptions { viewport, ..Default::default() };
-    let result = eframe::run_native("Rays Tuner", options, Box::new(move |cc| Ok(Box::new(app::RaysApp::new(cc, simulate)))));
+    let result = eframe::run_native(
+        "Rays Tuner",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::RaysApp::new(cc, simulate, dir, settings)))),
+    );
     // En Windows no hay consola: sin este aviso la app se cerraría sin explicación.
     if let Err(e) = &result {
         rfd::MessageDialog::new()

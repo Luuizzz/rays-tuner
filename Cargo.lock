@@ -1687,7 +1687,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rays-app"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "directories",
  "eframe",
@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "rays-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "rays-hid"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "hidapi",
  "rays-core",

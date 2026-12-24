@@ -2,7 +2,7 @@ use eframe::egui::{
     Align2, Color32, CursorIcon, Id, Mesh, Pos2, Rect, Response, Role, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
     epaint::PathStroke, pos2, vec2,
 };
-use rays_core::{BAND_COUNT, Biquad, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_Q, Profile};
+use rays_core::{BAND_COUNT, Biquad, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_GAIN, MIN_Q, Profile};
 
 use crate::theme::{self, DANGER, TEXT, TEXT_3, alpha, mix, white};
 use crate::widgets::{format_db, format_hz};
@@ -34,6 +34,11 @@ impl Axes {
         self.plot.center().y - db / SPAN_DB * self.plot.height() / 2.0
     }
 
+    /// Un punto por debajo de la gráfica se queda en el borde, para poder agarrarlo.
+    fn node_y(self, db: f32) -> f32 {
+        self.y(db.max(1.0 - SPAN_DB))
+    }
+
     fn freq(self, x: f32) -> f32 {
         MIN_FREQ * (MAX_FREQ / MIN_FREQ).powf((x - self.plot.left()) / self.plot.width())
     }
@@ -50,7 +55,7 @@ impl Curve<'_> {
         let id = Id::unique("curve");
         let mut response = ui.interact(plot.expand(12.0), id, Sense::click_and_drag());
 
-        let node = |p: &Profile, i: usize| pos2(axes.x(p.bands[i].freq), axes.y(p.bands[i].gain));
+        let node = |p: &Profile, i: usize| pos2(axes.x(p.bands[i].freq), axes.node_y(p.bands[i].gain));
         let nearest = |p: Pos2| {
             let distance = |i: &usize| node(self.profile, *i).distance(p) - if *i == *self.selected { 4.0 } else { 0.0 };
             (0..BAND_COUNT).min_by(|a, b| distance(a).total_cmp(&distance(b))).filter(|i| distance(i) < GRAB)
@@ -76,7 +81,7 @@ impl Curve<'_> {
             if response.dragged() && target.distance(node(self.profile, i)) > 0.5 {
                 let band = &mut self.profile.bands[i];
                 band.freq = axes.freq(target.x).clamp(MIN_FREQ, MAX_FREQ);
-                let gain = axes.db(target.y).clamp(-MAX_GAIN, MAX_GAIN);
+                let gain = axes.db(target.y).clamp(MIN_GAIN, MAX_GAIN);
                 band.gain = if gain.abs() < 0.12 { 0.0 } else { gain };
             }
         }
@@ -138,7 +143,7 @@ impl Curve<'_> {
 
         for i in (0..BAND_COUNT).filter(|i| i != self.selected).chain([*self.selected]) {
             let band = &shown.bands[i];
-            let center = pos2(axes.x(band.freq), axes.y(band.gain));
+            let center = pos2(axes.x(band.freq), axes.node_y(band.gain));
             let id = Id::unique(("node", i));
             let near = hovered == Some(i) || active == Some(i);
             let hover = ui.ctx().animate_bool_with_time(id.with("hover"), near, 0.14);
@@ -160,7 +165,7 @@ impl Curve<'_> {
             paint.text(center, Align2::CENTER_CENTER, i + 1, theme::semibold(10.5), ink);
         }
         if let Some(i) = active {
-            bubble(ui, plot, pos2(axes.x(shown.bands[i].freq), axes.y(shown.bands[i].gain)), &shown.bands[i]);
+            bubble(ui, plot, pos2(axes.x(shown.bands[i].freq), axes.node_y(shown.bands[i].gain)), &shown.bands[i]);
         }
     }
 }

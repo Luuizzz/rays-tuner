@@ -6,13 +6,20 @@ use std::thread;
 use eframe::egui::Context;
 use rays_core::{Profile, export_autoeq, parse_autoeq};
 
-use crate::store::replace;
-
-const MAX_SIZE: u64 = 1024 * 1024;
+use crate::store::{MAX_SIZE, file_stem, replace};
 
 pub enum Done {
     Imported(Result<Profile, String>),
-    Exported(Result<PathBuf, String>),
+    /// Dónde quedó y qué se escribió, ya con el nombre elegido.
+    Exported(Result<(PathBuf, Profile), String>),
+    Folder(PathBuf),
+}
+
+/// Abre una carpeta en el explorador de archivos.
+pub fn reveal(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    std::process::Command::new(program).arg(dir).spawn().map(|_| ())
 }
 
 /// Diálogos de archivo en su propio hilo, para que la interfaz no se detenga.
@@ -41,10 +48,17 @@ impl Files {
         });
     }
 
-    pub fn pick(&self, ctx: &Context) {
-        self.run(ctx, || {
-            let path = rfd::FileDialog::new().add_filter("AutoEQ o perfil", &["txt", "json"]).pick_file()?;
+    pub fn pick(&self, ctx: &Context, dir: PathBuf) {
+        self.run(ctx, move || {
+            let path = rfd::FileDialog::new().set_directory(dir).add_filter("AutoEQ o perfil", &["txt", "json"]).pick_file()?;
             Some(Done::Imported(import(&path)))
+        });
+    }
+
+    pub fn pick_folder(&self, ctx: &Context, dir: PathBuf) {
+        self.run(ctx, move || {
+            let dialog = rfd::FileDialog::new().set_title("Carpeta de perfiles").set_directory(dir);
+            dialog.pick_folder().map(Done::Folder)
         });
     }
 
@@ -52,20 +66,37 @@ impl Files {
         self.run(ctx, move || Some(Done::Imported(import(&path))));
     }
 
-    pub fn export(&self, ctx: &Context, profile: Profile) {
+    /// Pregunta dónde guardar, empezando por `dir`. El perfil toma el nombre del archivo.
+    pub fn save(&self, ctx: &Context, profile: Profile, dir: PathBuf) {
         self.run(ctx, move || {
-            let safe: String =
-                profile.name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
             let path = rfd::FileDialog::new()
+                .set_title("Guardar perfil")
+                .set_directory(dir)
                 .add_filter("Perfil de Rays Tuner", &["json"])
                 .add_filter("Texto de AutoEQ", &["txt"])
-                .set_file_name(format!("{safe}.json"))
+                .set_file_name(format!("{}.json", file_stem(&profile.name)))
                 .save_file()?;
-            let text =
-                if extension(&path) == "txt" { export_autoeq(&profile) } else { serde_json::to_string_pretty(&profile).ok()? };
-            Some(Done::Exported(replace(&path, text.as_bytes()).map(|()| path).map_err(|e| e.to_string())))
+            Some(Done::Exported(write(path, profile)))
         });
     }
+}
+
+fn write(mut path: PathBuf, mut profile: Profile) -> Result<(PathBuf, Profile), String> {
+    if !["json", "txt"].contains(&extension(&path).as_str()) {
+        path.as_mut_os_string().push(".json");
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    if stem != file_stem(&profile.name) {
+        profile.name = stem;
+    }
+    let profile = profile.sanitized();
+    let text = if extension(&path) == "txt" {
+        export_autoeq(&profile)
+    } else {
+        serde_json::to_string_pretty(&profile).map_err(|e| e.to_string())?
+    };
+    replace(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok((path, profile))
 }
 
 fn extension(path: &Path) -> String {
@@ -106,6 +137,16 @@ mod tests {
         assert_eq!(read("HD 600 ParametricEQ.txt", text).unwrap().name, "HD 600");
         let profile = Profile::flat("Mío");
         assert_eq!(read("a.JSON", serde_json::to_string(&profile).unwrap().as_bytes()).unwrap(), profile);
+    }
+
+    #[test]
+    fn a_saved_profile_takes_the_name_of_its_file() {
+        let dir = std::env::temp_dir().join(format!("rays-files-{}-save", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, profile) = write(dir.join("FPS v1.2"), Profile::flat("Mi preset")).unwrap();
+        assert_eq!((path.file_name().unwrap().to_str(), profile.name.as_str()), (Some("FPS v1.2.json"), "FPS v1.2"));
+        assert_eq!(import(&path).unwrap(), profile);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

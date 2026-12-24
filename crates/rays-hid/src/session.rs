@@ -168,6 +168,27 @@ impl<T: Transport> Session<T> {
         Check { problem: (!problems.is_empty()).then(|| problems.join(", ")), detail: detail.join("\n") }
     }
 
+    /// Relee por si otro programa, como la web, cambió los auriculares. Devuelve `true` si cambiaron.
+    /// Durante una vista previa no hace nada: lo que suena es nuestro.
+    pub fn sync(&mut self) -> Result<bool, Error> {
+        if self.is_previewing() || !self.sure {
+            return Ok(false);
+        }
+        let mut read = || match read_snapshot(&mut self.io) {
+            Err(Error::Protocol(_)) => Ok(None),
+            other => other.map(Some),
+        };
+        let first = read()?;
+        // Dos lecturas iguales, para no quedarse con una a medio cambiar.
+        if first.as_ref() == Some(&self.saved) || first != read()? {
+            return Ok(false);
+        }
+        let Some(snapshot) = first else { return Ok(false) };
+        self.now = target_of(&snapshot);
+        self.saved = snapshot;
+        Ok(true)
+    }
+
     /// Vuelve a lo guardado en flash.
     pub fn restore(&mut self) -> Result<(), Error> {
         self.go_to(&target_of(&self.saved))
@@ -325,6 +346,21 @@ mod tests {
         assert_ne!(s.io.ram, SimDevice::default().ram);
         s.restore().unwrap();
         assert_eq!(s.io.ram, SimDevice::default().ram);
+    }
+
+    #[test]
+    fn notices_changes_made_by_another_program() {
+        let mut s = open();
+        assert!(!s.sync().unwrap());
+        s.io.ram.bands[2] = RawBand::encode(2, &Band::peaking(640.0, 3.0, 1.0)).unwrap();
+        s.io.ram.pre_gain = -3 * 256;
+        let outside = s.io.ram.clone();
+        assert!(s.sync().unwrap());
+        assert_eq!(s.saved().profile().bands[2].freq, 640.0);
+        s.preview(&bass()).unwrap();
+        assert!(!s.sync().unwrap());
+        s.restore().unwrap();
+        assert_eq!(s.io.ram, outside);
     }
 
     #[test]

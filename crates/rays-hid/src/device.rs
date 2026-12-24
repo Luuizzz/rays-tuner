@@ -93,6 +93,17 @@ impl Snapshot {
         }
     }
 
+    /// Motivo por el que lo leído no se puede copiar a un perfil sin cambiar el sonido.
+    pub fn copy_blocker(&self) -> Option<&'static str> {
+        if self.preset != CUSTOM_PRESET {
+            return Some("solo puedo copiar el PEQ personalizado");
+        }
+        let profile = self.profile();
+        let same = |(i, raw): (usize, &RawBand)| RawBand::encode(i, &profile.bands[i]).is_ok_and(|ours| ours.sounds_like(raw));
+        let gain = self.pre_gain.is_none_or(|g| (g - profile.pre_gain).abs() < 0.05);
+        (!gain || !self.bands.iter().enumerate().all(same)).then_some("hay valores que un perfil no puede representar")
+    }
+
     pub fn verified_bands(&self) -> usize {
         self.bands.iter().filter(|b| b.matches_our_math()).count()
     }
@@ -183,6 +194,16 @@ mod tests {
         assert!(snap.supports_pre_gain());
         assert_eq!((snap.profile().bands[1].freq, snap.profile().bands[1].gain), (120.0, -1.5));
         assert_eq!(snap.write_blocker(), None);
+    }
+
+    #[test]
+    fn copies_only_what_a_profile_can_represent() {
+        let mut snap = read_snapshot(&mut SimDevice::default()).unwrap();
+        snap.bands[4] = RawBand::encode(4, &rays_core::Band::peaking(900.0, -17.5, 3.0)).unwrap();
+        assert_eq!(snap.copy_blocker(), None);
+        assert_eq!(snap.profile().bands[4].gain, -17.5);
+        assert!(Snapshot { pre_gain: Some(-60.0), ..snap.clone() }.copy_blocker().is_some());
+        assert!(Snapshot { preset: 3, ..snap }.copy_blocker().is_some());
     }
 
     #[test]

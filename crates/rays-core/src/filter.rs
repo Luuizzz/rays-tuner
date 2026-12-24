@@ -7,6 +7,8 @@ pub const SAMPLE_RATE: f64 = 96_000.0;
 
 pub const MIN_FREQ: f32 = 20.0;
 pub const MAX_FREQ: f32 = 20_000.0;
+/// Los límites de la web oficial, para no alterar un preset aplicado desde ella.
+pub const MIN_GAIN: f32 = -18.0;
 pub const MAX_GAIN: f32 = 12.0;
 pub const MIN_Q: f32 = 0.1;
 pub const MAX_Q: f32 = 10.0;
@@ -67,7 +69,7 @@ impl Band {
         Self {
             kind: self.kind,
             freq: fit(self.freq, MIN_FREQ, MAX_FREQ, 1000.0),
-            gain: fit(self.gain, -MAX_GAIN, MAX_GAIN, 0.0),
+            gain: fit(self.gain, MIN_GAIN, MAX_GAIN, 0.0),
             q: fit(self.q, MIN_Q, MAX_Q, 1.0),
         }
     }

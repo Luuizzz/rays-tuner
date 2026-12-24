@@ -26,6 +26,12 @@ pub mod icon {
     pub const RESET: &str = "\u{e148}";
     pub const SAVE: &str = "\u{e14d}";
     pub const UNDO: &str = "\u{e2a1}";
+    pub const SETTINGS: &str = "\u{e154}";
+    pub const FOLDER: &str = "\u{e0d7}";
+    pub const FOLDER_OPEN: &str = "\u{e247}";
+    pub const REDO: &str = "\u{e2a0}";
+    pub const COMPARE: &str = "\u{e382}";
+    pub const SEARCH: &str = "\u{e151}";
     pub const PROFILE: &str = "\u{e29a}";
 }
 
@@ -67,9 +73,21 @@ pub fn tilt(profile: &Profile) -> f32 {
 }
 
 /// Graves en naranja, equilibrio en violeta y agudos en cian.
-pub fn accent(tilt: f32) -> Color32 {
-    let hue = if tilt >= 0.0 { 258.0 + tilt * 127.0 } else { 258.0 + tilt * 70.0 };
-    Hsva::new((hue / 360.0).rem_euclid(1.0), 0.58, 1.0, 1.0).into()
+pub fn hue(tilt: f32) -> f32 {
+    (if tilt >= 0.0 { 258.0 + tilt * 127.0 } else { 258.0 + tilt * 70.0 }).rem_euclid(360.0)
+}
+
+pub fn color(hue: f32, vividness: f32) -> Color32 {
+    Hsva::new((hue / 360.0).rem_euclid(1.0), vividness, 1.0, 1.0).into()
+}
+
+pub fn hue_of(color: Color32) -> f32 {
+    Hsva::from(color).h * 360.0
+}
+
+/// Color frío que acompaña al principal en el fondo.
+pub fn companion(accent: Color32) -> Color32 {
+    mix(Color32::from_rgb(accent.b(), accent.r(), accent.g()), Color32::from_rgb(82, 97, 158), 0.6)
 }
 
 pub fn install(ctx: &egui::Context) {

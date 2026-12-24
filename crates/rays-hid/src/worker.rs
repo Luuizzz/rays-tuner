@@ -21,6 +21,8 @@ const RETRIES: u8 = 3;
 pub enum Command {
     /// Descarta la vista previa y vuelve a leer el dispositivo.
     Refresh,
+    /// Relee por si otro programa cambió los auriculares. No interrumpe una vista previa.
+    Sync,
     /// Usa el dispositivo simulado en vez del USB.
     Simulate(bool),
     /// Hace sonar un perfil sin guardarlo.
@@ -44,6 +46,8 @@ pub enum Event {
     Link(Link),
     /// La vista previa está sonando y se releyó.
     Previewing(Check),
+    /// Otro programa cambió los auriculares.
+    Changed(Box<Snapshot>),
     /// Se guardó en flash y se releyó.
     Saved(Box<Snapshot>),
     /// Falló una escritura. Se intentó volver a lo guardado.
@@ -151,6 +155,13 @@ impl Usb<'_> {
                         && let Some(session) = &self.session
                     {
                         (self.emit)(Event::Saved(Box::new(session.saved().clone())));
+                    }
+                }
+                Ok(Command::Sync) => {
+                    if self.write(Session::sync) == Some(true)
+                        && let Some(session) = &self.session
+                    {
+                        (self.emit)(Event::Changed(Box::new(session.saved().clone())));
                     }
                 }
                 Ok(command @ (Command::Refresh | Command::Simulate(_))) => {

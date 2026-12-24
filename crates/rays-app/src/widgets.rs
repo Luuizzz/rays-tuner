@@ -1,7 +1,7 @@
 use std::ops::RangeInclusive;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, DragValue, EventFilter, Id, Key, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui,
+    Align2, Color32, CursorIcon, DragValue, EventFilter, Id, Key, Mesh, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui,
     WidgetInfo, pos2, vec2,
 };
 
@@ -80,6 +80,8 @@ pub struct Knob<'a> {
     pub log: bool,
     /// El relleno sale del cero en lugar del extremo izquierdo.
     pub bipolar: bool,
+    /// El raíl muestra todos los tonos.
+    pub hues: bool,
     pub enabled: bool,
     pub format: fn(f64) -> String,
     pub parse: fn(&str) -> Option<f64>,
@@ -148,9 +150,13 @@ impl Knob<'_> {
         let origin = if self.bipolar { x(0.0) } else { track.left() };
         let (from, to) = (origin.min(x(shown)), origin.max(x(shown)));
         let paint = ui.painter();
-        paint.rect_filled(rail, 2.0, white(0.13));
-        let fill = if self.enabled { accent } else { white(0.2) };
-        paint.rect_filled(Rect::from_min_max(pos2(from, y - 2.0), pos2(to, y + 2.0)), 2.0, fill);
+        if self.hues {
+            paint.add(rainbow(Rect::from_min_max(pos2(x(0.0), y - 2.5), pos2(x(360.0), y + 2.5))));
+        } else {
+            paint.rect_filled(rail, 2.0, white(0.13));
+            let fill = if self.enabled { accent } else { white(0.2) };
+            paint.rect_filled(Rect::from_min_max(pos2(from, y - 2.0), pos2(to, y + 2.0)), 2.0, fill);
+        }
         let knob = pos2(x(shown), y);
         paint.circle_filled(knob + vec2(0.0, 1.0), 8.0 + hover, Color32::from_black_alpha(70));
         paint.circle_filled(knob, 7.0 + hover, if self.enabled { Color32::WHITE } else { Color32::from_gray(110) });
@@ -158,6 +164,46 @@ impl Knob<'_> {
         response.widget_info(|| WidgetInfo::slider(self.enabled, f64::from(*value), self.label));
         response.union(number)
     }
+}
+
+fn rainbow(rect: Rect) -> Mesh {
+    const STEPS: u32 = 36;
+    let mut mesh = Mesh::default();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let (x, color) = (rect.left() + rect.width() * t, theme::color(t * 360.0, 0.62));
+        mesh.colored_vertex(pos2(x, rect.top()), color);
+        mesh.colored_vertex(pos2(x, rect.bottom()), color);
+        if i > 0 {
+            let n = i * 2;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    mesh
+}
+
+/// Opciones excluyentes en una misma barra. Devuelve `true` si cambia la elegida.
+pub fn segmented(ui: &mut Ui, name: &str, options: &[&str], selected: &mut usize) -> bool {
+    const CELL: f32 = 58.0;
+    let (bar, _) = ui.allocate_exact_size(vec2(CELL * options.len() as f32 + 6.0, 32.0), Sense::hover());
+    ui.painter().rect_filled(bar, 10.0, Color32::from_black_alpha(70));
+    let before = *selected;
+    let slide = ui.ctx().animate_value_with_time(Id::unique(("segmented", name)), before as f32, 0.16);
+    let cell = |i: f32| Rect::from_min_size(bar.min + vec2(3.0 + i * CELL, 3.0), vec2(CELL, 26.0));
+    ui.painter().rect_filled(cell(slide), 8.0, white(0.16));
+    for (i, label) in options.iter().enumerate() {
+        let rect = cell(i as f32);
+        let response = ui.interact(rect, Id::unique(("segment", name, i)), Sense::click());
+        if response.clicked() {
+            *selected = i;
+        }
+        let ink = mix(TEXT_2, TEXT, fade(ui, &response, "ink", i == before || response.hovered()));
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, *label, theme::medium(12.5), ink);
+        focus_ring(ui, &response, rect, 8.0);
+        response.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == before, format!("{name} {label}")));
+    }
+    *selected != before
 }
 
 pub fn format_hz(v: f64) -> String {

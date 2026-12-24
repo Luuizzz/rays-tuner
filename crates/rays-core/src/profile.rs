@@ -7,8 +7,8 @@ pub const BAND_COUNT: usize = 8;
 /// Margen extra del pre-gain automático sobre el pico calculado.
 const HEADROOM_DB: f64 = 0.2;
 
-/// Mínimo pre-gain que admite el DSP.
-const MIN_PRE_GAIN: f32 = -12.0;
+/// Mínimo pre-gain que usa la app. La web oficial llega más abajo.
+pub const MIN_PRE_GAIN: f32 = -24.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
@@ -48,7 +48,7 @@ impl Profile {
             .fold(0.0, f64::max)
     }
 
-    /// Pre-gain que evita saturar, hasta donde llega el DSP. Si no alcanza, `clipping_db` lo refleja.
+    /// Pre-gain que evita saturar, hasta `MIN_PRE_GAIN`. Si no alcanza, `clipping_db` lo refleja.
     pub fn safe_pre_gain(&self) -> f32 {
         let peak = self.peak_db();
         if peak < 0.05 { 0.0 } else { (-((peak + HEADROOM_DB) * 10.0).ceil() / 10.0).max(MIN_PRE_GAIN.into()) as f32 }
@@ -104,7 +104,8 @@ mod tests {
         let mut p = Profile::flat("x");
         p.bands[2] = Band::peaking(200.0, 12.0, 0.7);
         p.bands[3] = Band::peaking(210.0, 12.0, 0.7);
-        assert_eq!(p.safe_pre_gain(), -12.0);
+        p.bands[4] = Band::peaking(205.0, 12.0, 0.7);
+        assert_eq!(p.safe_pre_gain(), MIN_PRE_GAIN);
         assert!(p.clipping_db() > 11.0);
     }
 

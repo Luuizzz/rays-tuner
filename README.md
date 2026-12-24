@@ -18,7 +18,27 @@ Abre `rays-tuner.exe` con los Rays conectados por USB-C. Para probarlo sin ellos
 - La gráfica muestra solo lo que añade el ecualizador: 0 dB son tus Rays sin ecualizar, no su respuesta medida.
 - `Ctrl+Z` deshace, también si eliminas un perfil.
 
-Los perfiles y respaldos están en `%APPDATA%\RaysTuner\data`.
+### Traer un preset de la web
+
+1. Aplica en la web oficial el preset que te guste.
+2. Vuelve a Rays Tuner. Detecta el cambio y lo muestra en «Mis Rays».
+3. Pulsa «Guardar como perfil» y ponle nombre. El explorador ya se abre en la carpeta de perfiles.
+
+### Comparar y personalizar
+
+- El botón de la oreja (`Ctrl+B`) alterna entre tu perfil y el sonido sin ecualizar, con el mismo pre-gain.
+- En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz y la carpeta de perfiles. Nada de eso se envía a los auriculares.
+
+### Dónde se guarda todo
+
+En `%APPDATA%\RaysTuner\data`. La app crea las carpetas si no existen.
+
+| Carpeta | Contenido |
+|---|---|
+| `perfiles` | Un archivo `.json` por perfil. Puedes copiar, renombrar o borrar archivos: la app los relee al volver a ella |
+| `eliminados` | Los perfiles que borraste, por si quieres recuperarlos |
+| `ajustes.json` | Aspecto de la app, tamaño de la ventana y carpeta de perfiles elegida |
+| `respaldos` | Lo que tenían tus Rays, con los bytes originales |
 
 ## Estructura
 
