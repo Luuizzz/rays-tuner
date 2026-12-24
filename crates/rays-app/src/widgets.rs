@@ -36,14 +36,26 @@ pub fn paint_icon_button(ui: &Ui, rect: Rect, response: &Response, icon: &str, e
 }
 
 pub fn text_button(ui: &mut Ui, icon: &str, label: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.into(), theme::medium(12.5), TEXT);
-    let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 42.0, 30.0), Sense::click());
-    let hover = fade(ui, &response, "hover", response.hovered());
-    ui.painter().rect_filled(rect, 8.0, white(0.08 + 0.06 * hover));
-    ui.painter().text(pos2(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, icon, theme::icons(14.0), TEXT_2);
-    ui.painter().galley(pos2(rect.left() + 31.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    label_button(ui, icon, label, true, |hover| (white(0.08 + 0.06 * hover), TEXT))
+}
+
+/// La acción principal de la pantalla.
+pub fn primary_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool) -> Response {
+    let ink = if enabled { theme::BASE } else { white(0.35) };
+    label_button(ui, icon, label, enabled, |hover| (if enabled { white(0.92 + 0.08 * hover) } else { white(0.07) }, ink))
+}
+
+fn label_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool, colors: impl Fn(f32) -> (Color32, Color32)) -> Response {
+    let width = ui.painter().layout_no_wrap(label.into(), theme::medium(12.5), TEXT).size().x;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(width + 42.0, 30.0), sense);
+    let (fill, ink) = colors(fade(ui, &response, "hover", enabled && response.hovered()));
+    let y = rect.center().y;
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().text(pos2(rect.left() + 18.0, y), Align2::CENTER_CENTER, icon, theme::icons(14.0), ink);
+    ui.painter().text(pos2(rect.left() + 31.0, y), Align2::LEFT_CENTER, label, theme::medium(12.5), ink);
     focus_ring(ui, &response, rect, 8.0);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     response
 }
 

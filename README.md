@@ -2,7 +2,12 @@
 
 Ecualizador local para los Moondrop Rays en Windows. Escrito en Rust, sin navegador y sin conexión a internet.
 
-**Estado: solo lectura.** Lee los auriculares y guarda un respaldo, pero todavía no escribe nada en ellos. Los perfiles que edites se quedan en el equipo.
+## Cómo escribe en los auriculares
+
+- **Vista previa:** al elegir o editar un perfil suena al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Descartar» o al cerrar la app.
+- **Guardar en los Rays:** lo escribe en su memoria flash. Solo ocurre al pulsar ese botón, y nunca sin un respaldo previo en disco.
+
+Cada envío se relee para comprobarlo. Si la app no reconoce lo que lee, no escribe. No incluye ningún comando de firmware.
 
 ## Uso
 
@@ -19,7 +24,7 @@ Los perfiles y respaldos están en `%APPDATA%\RaysTuner\data`.
 | Crate | Responsabilidad |
 |---|---|
 | `rays-core` | Filtros, formato Q2.30, límites del DSP y perfiles |
-| `rays-hid` | Protocolo USB en solo lectura, dispositivo simulado e hilo de comunicación |
+| `rays-hid` | Protocolo USB, vista previa y guardado, dispositivo simulado e hilo de comunicación |
 | `rays-app` | Interfaz con `egui` |
 
 Un filtro que no cabe en el DSP se rechaza con un aviso. Nunca se recorta, porque eso cambiaría el sonido.

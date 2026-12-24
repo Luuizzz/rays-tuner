@@ -24,6 +24,7 @@ pub mod icon {
     pub const CLOSE: &str = "\u{e1b2}";
     pub const REFRESH: &str = "\u{e145}";
     pub const RESET: &str = "\u{e148}";
+    pub const SAVE: &str = "\u{e14d}";
     pub const UNDO: &str = "\u{e2a1}";
     pub const PROFILE: &str = "\u{e29a}";
 }

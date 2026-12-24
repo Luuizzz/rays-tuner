@@ -1,24 +1,34 @@
 use std::ffi::CString;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use hidapi::{HidApi, HidDevice, MAX_REPORT_DESCRIPTOR_SIZE};
+use rays_core::Profile;
 
-use crate::device::{Error, Snapshot, Transport, read_snapshot};
+use crate::device::{Error, Snapshot, Transport};
 use crate::protocol::{PRODUCT_ID, REPORT_ID, VENDOR_ID};
+use crate::session::Session;
 use crate::sim::SimDevice;
 
 const POLL: Duration = Duration::from_millis(1500);
+/// Calma necesaria tras el último cambio antes de releer para verificar.
+const QUIET: Duration = Duration::from_millis(300);
 /// Intentos automáticos si la lectura falla justo al conectar.
 const RETRIES: u8 = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// Vuelve a leer el dispositivo conectado.
+    /// Descarta la vista previa y vuelve a leer el dispositivo.
     Refresh,
     /// Usa el dispositivo simulado en vez del USB.
     Simulate(bool),
+    /// Hace sonar un perfil sin guardarlo.
+    Preview(Box<Profile>),
+    /// Vuelve a lo guardado en flash.
+    Restore,
+    /// Guarda en flash lo que suena.
+    Save,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,12 +39,23 @@ pub enum Link {
     Failed(Error),
 }
 
-pub type Event = Link;
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Link(Link),
+    /// La vista previa está sonando y verificada.
+    Previewing,
+    /// Se guardó en flash y se releyó.
+    Saved(Box<Snapshot>),
+    /// Falló una escritura. Se intentó volver a lo guardado.
+    WriteFailed(Error),
+}
 
 /// Hilo dueño del USB. La interfaz solo envía órdenes y recibe estados.
+/// Al soltarlo se descarta la vista previa, para que lo que suene sea siempre lo guardado.
 pub struct Worker {
-    commands: Sender<Command>,
+    commands: Option<Sender<Command>>,
     events: Receiver<Event>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -43,19 +64,18 @@ impl Worker {
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let emit = move |event| {
-            let alive = outbox.send(event).is_ok();
+            let _ = outbox.send(event);
             wake();
-            alive
         };
-        thread::Builder::new()
-            .name("rays-usb".into())
-            .spawn(move || run(simulate, &inbox, &emit))
-            .expect("no se pudo crear el hilo USB");
-        Self { commands, events }
+        let work = move || Usb { emit: &emit, simulate, session: None, known: None, searching: false, failures: 0 }.run(&inbox);
+        let thread = thread::Builder::new().name("rays-usb".into()).spawn(work).expect("no se pudo crear el hilo USB");
+        Self { commands: Some(commands), events, thread: Some(thread) }
     }
 
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        if let Some(commands) = &self.commands {
+            let _ = commands.send(command);
+        }
     }
 
     pub fn poll(&self) -> impl Iterator<Item = Event> + '_ {
@@ -63,71 +83,166 @@ impl Worker {
     }
 }
 
-fn run(mut simulate: bool, inbox: &Receiver<Command>, emit: &dyn Fn(Event) -> bool) {
-    let mut api = HidApi::new();
-    let mut known: Option<CString> = None;
-    let mut refresh = true;
-    let mut searching = false;
-    let mut failures = 0;
-    loop {
-        if simulate {
-            if refresh && !(emit(Link::Reading) && emit(result(read_snapshot(&mut SimDevice::default()), true))) {
-                return;
-            }
-        } else {
-            match api.as_mut().map_err(|e| Error::Io(e.to_string())).and_then(|api| find(api, known.as_ref())) {
-                Ok(Some(path)) => {
-                    searching = false;
-                    if known.as_ref() != Some(&path) {
-                        failures = 0;
-                    }
-                    if refresh || known.as_ref() != Some(&path) || (1..RETRIES).contains(&failures) {
-                        if !emit(Link::Reading) {
-                            return;
-                        }
-                        let outcome = api.as_ref().map_err(|e| Error::Io(e.to_string())).and_then(|api| open(api, &path));
-                        let event = result(outcome.and_then(|mut d| read_snapshot(&mut d)), false);
-                        known = Some(path);
-                        failures = if matches!(event, Link::Failed(_)) { failures.saturating_add(1) } else { 0 };
-                        if !emit(event) {
-                            return;
-                        }
-                    }
-                }
-                Ok(None) => {
-                    known = None;
-                    if !searching && !emit(Link::Searching) {
-                        return;
-                    }
-                    searching = true;
-                }
-                Err(e) => {
-                    known = None;
-                    if refresh && !emit(Link::Failed(e)) {
-                        return;
-                    }
-                }
-            }
-        }
-        refresh = false;
-        match inbox.recv_timeout(POLL) {
-            Ok(Command::Refresh) => refresh = true,
-            Ok(Command::Simulate(on)) => {
-                simulate = on;
-                known = None;
-                searching = false;
-                refresh = true;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+impl Worker {
+    /// Descarta la vista previa, cierra el dispositivo y espera al hilo.
+    pub fn stop(&mut self) {
+        self.commands = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
-fn result(outcome: Result<Snapshot, Error>, simulated: bool) -> Link {
-    match outcome {
-        Ok(snapshot) => Link::Ready { snapshot: Box::new(snapshot), simulated },
-        Err(e) => Link::Failed(e),
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Usb<'a> {
+    emit: &'a dyn Fn(Event),
+    simulate: bool,
+    session: Option<Session<Box<dyn Transport>>>,
+    known: Option<CString>,
+    searching: bool,
+    failures: u8,
+}
+
+impl Usb<'_> {
+    fn run(mut self, inbox: &Receiver<Command>) {
+        let mut api = HidApi::new();
+        let mut next_look = Instant::now();
+        let mut verify_at: Option<Instant> = None;
+        let mut queued: Option<Command> = None;
+        loop {
+            if Instant::now() >= next_look {
+                self.look(&mut api);
+                next_look = Instant::now() + POLL;
+            }
+            if self.session.is_none() {
+                verify_at = None;
+            }
+            let wake = verify_at.map_or(next_look, |at| at.min(next_look));
+            let command = match queued.take() {
+                Some(command) => Ok(command),
+                None => inbox.recv_timeout(wake.saturating_duration_since(Instant::now())),
+            };
+            match command {
+                Ok(Command::Preview(mut profile)) => {
+                    // Al arrastrar llegan muchas: solo importa la última.
+                    queued = loop {
+                        match inbox.try_recv() {
+                            Ok(Command::Preview(newer)) => profile = newer,
+                            Ok(other) => break Some(other),
+                            Err(_) => break None,
+                        }
+                    };
+                    if self.write(|s| s.preview(&profile)) {
+                        verify_at = Some(Instant::now() + QUIET);
+                    }
+                }
+                Ok(Command::Restore) => {
+                    verify_at = None;
+                    self.write(Session::restore);
+                }
+                Ok(Command::Save) => {
+                    verify_at = None;
+                    if self.write(Session::save)
+                        && let Some(session) = &self.session
+                    {
+                        (self.emit)(Event::Saved(Box::new(session.saved().clone())));
+                    }
+                }
+                Ok(command @ (Command::Refresh | Command::Simulate(_))) => {
+                    self.write(Session::restore);
+                    if let Command::Simulate(on) = command {
+                        self.simulate = on;
+                    }
+                    (self.session, self.known, self.searching, self.failures) = (None, None, false, 0);
+                    next_look = Instant::now();
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if verify_at.is_some_and(|at| Instant::now() >= at) {
+                        verify_at = None;
+                        if self.write(Session::verify) {
+                            (self.emit)(Event::Previewing);
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(session) = &mut self.session {
+                        let _ = session.restore();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Ejecuta una escritura. Si falla, avisa e intenta dejar los auriculares como estaban.
+    fn write(&mut self, work: impl FnOnce(&mut Session<Box<dyn Transport>>) -> Result<(), Error>) -> bool {
+        let Some(session) = &mut self.session else { return false };
+        let Err(error) = work(session) else { return true };
+        if session.restore().is_err() {
+            self.session = None;
+            self.known = None;
+        }
+        (self.emit)(Event::WriteFailed(error));
+        false
+    }
+
+    /// Busca los auriculares y abre la sesión si acaban de aparecer.
+    fn look(&mut self, api: &mut Result<HidApi, hidapi::HidError>) {
+        if self.simulate {
+            if self.session.is_none() {
+                self.start(Ok(Box::new(SimDevice::default())));
+            }
+            return;
+        }
+        match api.as_mut().map_err(|e| Error::Io(e.to_string())).and_then(|api| find(api, self.known.as_ref())) {
+            Ok(Some(path)) => {
+                self.searching = false;
+                if self.known.as_ref() != Some(&path) {
+                    self.failures = 0;
+                    self.session = None;
+                }
+                if self.session.is_none() && self.failures < RETRIES {
+                    let io = api.as_ref().map_err(|e| Error::Io(e.to_string())).and_then(|api| open(api, &path));
+                    self.known = Some(path);
+                    self.start(io.map(|io| Box::new(io) as Box<dyn Transport>));
+                }
+            }
+            Ok(None) => {
+                (self.session, self.known) = (None, None);
+                if !self.searching {
+                    (self.emit)(Event::Link(Link::Searching));
+                }
+                self.searching = true;
+            }
+            Err(e) => {
+                if self.failures < RETRIES {
+                    self.failures += 1;
+                    (self.emit)(Event::Link(Link::Failed(e)));
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, io: Result<Box<dyn Transport>, Error>) {
+        (self.emit)(Event::Link(Link::Reading));
+        let link = match io.and_then(Session::open) {
+            Ok(session) => {
+                let snapshot = Box::new(session.saved().clone());
+                self.session = Some(session);
+                self.failures = 0;
+                Link::Ready { snapshot, simulated: self.simulate }
+            }
+            Err(e) => {
+                self.failures += 1;
+                Link::Failed(e)
+            }
+        };
+        (self.emit)(Event::Link(link));
     }
 }
 
@@ -207,10 +322,38 @@ mod tests {
         assert!(!carries_report(&[0xFE], 0x4B));
     }
 
+    fn next(worker: &Worker) -> Event {
+        let limit = Duration::from_secs(5);
+        loop {
+            let event = worker.events.recv_timeout(limit).expect("evento");
+            if event != Event::Link(Link::Reading) {
+                return event;
+            }
+        }
+    }
+
     #[test]
-    fn the_simulated_device_reaches_the_interface() {
+    fn preview_and_save_through_the_worker() {
         let worker = Worker::spawn(true, || {});
-        let ready = worker.events.iter().find(|e| *e != Link::Reading).unwrap();
-        assert!(matches!(ready, Link::Ready { simulated: true, .. }));
+        assert!(matches!(next(&worker), Event::Link(Link::Ready { simulated: true, .. })));
+        let mut profile = Profile::flat("x");
+        for gain in 1..=6 {
+            profile.bands[1].gain = gain as f32;
+            worker.send(Command::Preview(Box::new(profile.clone())));
+        }
+        assert_eq!(next(&worker), Event::Previewing);
+        worker.send(Command::Save);
+        let Event::Saved(snapshot) = next(&worker) else { panic!("no guardó") };
+        assert_eq!(snapshot.profile().bands[1].gain, 6.0);
+    }
+
+    #[test]
+    fn a_rejected_profile_is_reported() {
+        let worker = Worker::spawn(true, || {});
+        next(&worker);
+        let mut profile = Profile::flat("x");
+        profile.bands[7] = rays_core::Band::peaking(20_000.0, 12.0, 0.3);
+        worker.send(Command::Preview(Box::new(profile)));
+        assert_eq!(next(&worker), Event::WriteFailed(Error::Rejected(7)));
     }
 }

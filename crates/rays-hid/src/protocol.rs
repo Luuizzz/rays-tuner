@@ -1,4 +1,4 @@
-use rays_core::{BAND_COUNT, Band, Biquad, FilterKind, log_frequencies, unpack};
+use rays_core::{BAND_COUNT, Band, Biquad, FilterKind, OutOfRange, log_frequencies, pack, unpack};
 
 pub const VENDOR_ID: u16 = 0x35D8;
 pub const PRODUCT_ID: u16 = 0x011B;
@@ -6,12 +6,15 @@ pub const REPORT_ID: u8 = 0x4B;
 pub const REPORT_LEN: usize = 64;
 pub const RAW_BAND_LEN: usize = 33;
 
+const OP_WRITE: u8 = 0x01;
 const OP_READ: u8 = 0x80;
+
+/// Ranura del ecualizador personalizado. Las 0 a 4 son los presets de fábrica.
+pub const CUSTOM_PRESET: u8 = 7;
 
 /// Cubre el redondeo de Q y ganancia a 1/256, muy por debajo de lo audible.
 const TOLERANCE_DB: f64 = 0.1;
 
-/// Lecturas disponibles. No existe equivalente para escribir.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Read {
     Firmware,
@@ -59,6 +62,50 @@ impl Read {
     }
 }
 
+/// Escrituras disponibles. Los comandos de firmware y de borrado total no están a propósito.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Write {
+    Preset(u8),
+    Band(RawBand),
+    /// Activa las bandas enviadas. Sin esto no se oyen.
+    Commit,
+    PreGain(i16),
+    /// Guarda en flash el preset activo y sus bandas.
+    SaveEq,
+    /// Guarda en flash el pre-gain.
+    SaveGains,
+}
+
+impl Write {
+    pub fn frame(&self) -> [u8; REPORT_LEN] {
+        let gain;
+        let (command, payload): (u8, &[u8]) = match self {
+            Self::SaveEq => (0x01, &[]),
+            Self::SaveGains => (0x04, &[]),
+            Self::Band(raw) => (0x09, &raw.0),
+            Self::Commit => (0x0A, &[0, 0, 0xFF, 0xFF]),
+            Self::Preset(index) => (0x0F, std::slice::from_ref(index)),
+            Self::PreGain(value) => {
+                gain = value.to_le_bytes();
+                (0x23, &gain)
+            }
+        };
+        let mut out = [0; REPORT_LEN];
+        out[..4].copy_from_slice(&[REPORT_ID, OP_WRITE, command, payload.len() as u8]);
+        out[4..4 + payload.len()].copy_from_slice(payload);
+        out
+    }
+
+    /// Lo que queda guardado al desconectar los auriculares.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, Self::SaveEq | Self::SaveGains)
+    }
+}
+
+pub fn encode_gain(db: f32) -> i16 {
+    (db * 256.0).round() as i16
+}
+
 pub fn decode_gain(payload: &[u8]) -> f32 {
     f32::from(i16::from_le_bytes([payload[0], payload[1]])) / 256.0
 }
@@ -80,6 +127,38 @@ pub fn firmware_at_least(version: &str, minimum: [u32; 2]) -> bool {
 pub struct RawBand(pub [u8; RAW_BAND_LEN]);
 
 impl RawBand {
+    /// Codifica como la web oficial: coeficientes con los valores exactos y parámetros redondeados.
+    /// Una banda apagada se envía plana, que suena igual.
+    pub fn encode(index: usize, band: &Band) -> Result<Self, OutOfRange> {
+        let mut exact = band.clamped();
+        exact.freq = exact.freq.round();
+        if exact.kind == FilterKind::Off {
+            (exact.kind, exact.gain) = (FilterKind::Peaking, 0.0);
+        }
+        let rounded = exact.quantized();
+        let mut raw = [0; RAW_BAND_LEN];
+        for (slot, value) in raw[4..24].chunks_exact_mut(4).zip(pack(&exact.biquad())?) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        raw[24..26].copy_from_slice(&(rounded.freq as u16).to_le_bytes());
+        raw[26..28].copy_from_slice(&((rounded.q * 256.0) as u16).to_le_bytes());
+        raw[28..30].copy_from_slice(&encode_gain(rounded.gain).to_le_bytes());
+        raw[30] = rounded.kind as u8;
+        Ok(Self(raw).addressed(index))
+    }
+
+    /// Los mismos datos, dirigidos a una banda de la ranura personalizada.
+    pub fn addressed(mut self, index: usize) -> Self {
+        self.0[..4].copy_from_slice(&[0, index as u8, 0, 0]);
+        self.0[31..].copy_from_slice(&[0, CUSTOM_PRESET]);
+        self
+    }
+
+    /// Compara coeficientes y parámetros, sin contar a qué ranura van dirigidos.
+    pub fn same_filter(&self, other: &Self) -> bool {
+        self.0[4..31] == other.0[4..31]
+    }
+
     pub fn hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -141,6 +220,30 @@ mod tests {
             assert_eq!(read.frame()[..2], [REPORT_ID, OP_READ]);
         }
         assert_eq!(Read::Band(5).frame()[..6], [0x4B, 0x80, 0x09, 2, 0, 5]);
+    }
+
+    #[test]
+    fn write_frames_match_the_official_app() {
+        assert_eq!(Write::Preset(7).frame()[..5], [0x4B, 1, 0x0F, 1, 7]);
+        assert_eq!(Write::Commit.frame()[..8], [0x4B, 1, 0x0A, 4, 0, 0, 0xFF, 0xFF]);
+        assert_eq!(Write::PreGain(encode_gain(-9.0)).frame()[..6], [0x4B, 1, 0x23, 2, 0, 0xF7]);
+        assert_eq!(Write::SaveEq.frame()[..4], [0x4B, 1, 0x01, 0]);
+        assert_eq!(Write::SaveGains.frame()[..4], [0x4B, 1, 0x04, 0]);
+        let raw = RawBand::encode(3, &Band::peaking(1000.0, -2.5, 0.2)).unwrap();
+        let frame = Write::Band(raw).frame();
+        assert_eq!(frame[..8], [0x4B, 1, 0x09, 33, 0, 3, 0, 0]);
+        assert_eq!(frame[28..37], [0xE8, 0x03, 51, 0, 0x80, 0xFD, 2, 0, 7]);
+    }
+
+    #[test]
+    fn encoding_keeps_exact_coefficients_and_refuses_overflow() {
+        let band = Band::peaking(37.0, -5.0, 0.2);
+        let raw = RawBand::encode(0, &band).unwrap();
+        assert_eq!(raw.coefficients(), pack(&band.biquad()).unwrap());
+        assert!(raw.matches_our_math());
+        assert!(RawBand::encode(0, &Band::peaking(20_000.0, 12.0, 0.3)).is_err());
+        let off = RawBand::encode(0, &Band { kind: FilterKind::Off, ..band }).unwrap();
+        assert!(off.biquad().gain_db(37.0).abs() < 1e-6);
     }
 
     #[test]

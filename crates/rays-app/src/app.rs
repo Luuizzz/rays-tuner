@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use eframe::glow;
 use rays_core::{BAND_COUNT, Band, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_Q, Profile};
-use rays_hid::{Command, Link, Snapshot, Worker};
+use rays_hid::{Command, Event, Link, Snapshot, Worker};
 
 use crate::backdrop::Backdrop;
 use crate::curve::Curve;
@@ -12,7 +12,9 @@ use crate::files::{Done, Files};
 use crate::motion::{SNAPPY, SOFT, Spring, smoothstep};
 use crate::store::{Library, Store};
 use crate::theme::{self, DANGER, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
-use crate::widgets::{Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, switch, text_button};
+use crate::widgets::{
+    Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, primary_button, switch, text_button,
+};
 use crate::window::{self, TITLEBAR};
 
 const SIDEBAR: f32 = 236.0;
@@ -20,6 +22,19 @@ const MARGIN: f32 = 28.0;
 const UNDO_LIMIT: usize = 60;
 const SAVE_DELAY: f64 = 0.6;
 const TOAST_TIME: f64 = 4.0;
+
+/// Relación entre lo que se ve y lo que suena en los auriculares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Output {
+    /// Suena lo guardado.
+    Saved,
+    /// Enviando la vista previa.
+    Sending,
+    /// Suena la vista previa, verificada.
+    Previewing,
+    /// Guardando en flash.
+    Storing,
+}
 
 struct Toast {
     text: String,
@@ -84,6 +99,11 @@ pub struct RaysApp {
     worker: Worker,
     backdrop: Backdrop,
     link: Link,
+    output: Output,
+    /// Último perfil enviado. `None` si suena lo leído de los auriculares.
+    sent: Option<Profile>,
+    /// Hay un respaldo en disco, condición para escribir en flash.
+    backed_up: bool,
     device: Option<Profile>,
     library: Library,
     undo: Vec<Library>,
@@ -111,6 +131,9 @@ impl RaysApp {
             worker: Worker::spawn(simulate, move || ctx.request_repaint()),
             backdrop: Backdrop::new(cc.gl.as_ref()),
             link: Link::Searching,
+            output: Output::Saved,
+            sent: None,
+            backed_up: false,
             device: None,
             library,
             undo: Vec::new(),
@@ -180,7 +203,7 @@ impl RaysApp {
             }
             None => {
                 self.add(ctx, draft);
-                self.say(ctx, "Creé una copia para que edites sin tocar lo leído de tus Rays", TEXT_2);
+                self.say(ctx, "Creé una copia para editar. Lo guardado en tus Rays sigue igual", TEXT_2);
             }
         }
         self.editing = true;
@@ -200,20 +223,94 @@ impl RaysApp {
         }
     }
 
-    fn receive(&mut self, ctx: &Context) {
-        let events: Vec<Link> = self.worker.poll().collect();
-        for link in events {
-            if let Link::Ready { snapshot, simulated } = &link {
-                self.device = Some(snapshot.profile());
-                if !simulated {
-                    match self.store.backup(&snapshot.backup_json()) {
-                        Ok(true) => self.say(ctx, "Respaldo de tus Rays guardado", OK),
-                        Ok(false) => {}
-                        Err(e) => self.say(ctx, format!("No pude guardar el respaldo: {e}"), DANGER),
-                    }
+    /// Toma como referencia lo guardado en los auriculares y lo respalda en disco.
+    fn adopt(&mut self, ctx: &Context, snapshot: &Snapshot, simulated: bool) {
+        self.device = Some(snapshot.profile());
+        if simulated {
+            self.backed_up = true;
+            return;
+        }
+        let result = self.store.backup(&snapshot.backup_json());
+        self.backed_up = result.is_ok();
+        match result {
+            Ok(true) => self.say(ctx, "Respaldo de tus Rays guardado", OK),
+            Ok(false) => {}
+            Err(e) => self.say(ctx, format!("No pude guardar el respaldo, así que no escribiré en la memoria: {e}"), DANGER),
+        }
+    }
+
+    fn can_write(&self) -> bool {
+        self.snapshot().is_some_and(|s| s.write_blocker().is_none())
+    }
+
+    /// Hace que suene lo que se ve. No toca la memoria de los auriculares.
+    fn follow(&mut self) {
+        if !self.can_write() || self.output == Output::Storing {
+            return;
+        }
+        let wanted = self.library.selected.map(|_| self.current());
+        match (&wanted, &self.sent) {
+            (None, None) => {}
+            (None, Some(_)) => {
+                self.worker.send(Command::Restore);
+                (self.output, self.sent) = (Output::Saved, None);
+            }
+            (Some(new), old) => {
+                let same = old
+                    .as_ref()
+                    .is_some_and(|old| old.bands == new.bands && old.effective_pre_gain() == new.effective_pre_gain());
+                if !same && new.rejected().is_empty() {
+                    self.worker.send(Command::Preview(Box::new(new.clone())));
+                    (self.output, self.sent) = (Output::Sending, wanted);
                 }
             }
-            self.link = link;
+        }
+    }
+
+    fn receive(&mut self, ctx: &Context) {
+        let events: Vec<Event> = self.worker.poll().collect();
+        for event in events {
+            match event {
+                Event::Link(link) => {
+                    if let Link::Ready { snapshot, simulated } = &link {
+                        self.adopt(ctx, snapshot, *simulated);
+                        // Al conectar se muestra lo que suena de verdad.
+                        self.library.selected = None;
+                    } else if self.library.selected.is_none()
+                        && !matches!(link, Link::Reading)
+                        && !self.library.profiles.is_empty()
+                    {
+                        self.library.selected = Some(0);
+                    }
+                    if !matches!(link, Link::Ready { .. } | Link::Reading) {
+                        self.device = None;
+                    }
+                    (self.output, self.sent) = (Output::Saved, None);
+                    self.link = link;
+                }
+                Event::Previewing => {
+                    if self.output == Output::Sending {
+                        self.output = Output::Previewing;
+                    }
+                }
+                Event::Saved(snapshot) => {
+                    if let Link::Ready { snapshot: old, simulated } = &mut self.link {
+                        *old = snapshot.clone();
+                        let simulated = *simulated;
+                        self.adopt(ctx, &snapshot, simulated);
+                    }
+                    if self.output == Output::Storing {
+                        self.output = Output::Saved;
+                    }
+                    self.say(ctx, "Guardado en la memoria de tus Rays", OK);
+                }
+                Event::WriteFailed(e) => {
+                    self.output = Output::Saved;
+                    self.library.selected = None;
+                    self.sent = None;
+                    self.say(ctx, format!("{e}. Volví a lo que tenías guardado"), DANGER);
+                }
+            }
         }
         let done: Vec<Done> = self.files.poll().collect();
         for item in done {
@@ -320,7 +417,8 @@ impl RaysApp {
             Link::Ready { snapshot, simulated } => {
                 let firmware = snapshot.firmware.as_deref().unwrap_or("desconocido");
                 let title = if *simulated { "Rays simulados" } else { "Rays conectados" };
-                (if *simulated { WARN } else { OK }, title, format!("Firmware {firmware}, solo lectura"), *simulated)
+                let mode = if snapshot.write_blocker().is_some() { ", solo lectura" } else { "" };
+                (if *simulated { WARN } else { OK }, title, format!("Firmware {firmware}{mode}"), *simulated)
             }
             Link::Failed(e) => (DANGER, "No pude leerlos", e.to_string(), false),
         };
@@ -336,12 +434,7 @@ impl RaysApp {
         ui.scope_builder(UiBuilder::new().max_rect(actions).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
             if simulated {
                 if text_button(ui, icon::CLOSE, "Salir de simulación").clicked() {
-                    self.device = None;
-                    self.link = Link::Searching;
                     self.worker.send(Command::Simulate(false));
-                    if self.library.selected.is_none() && !self.library.profiles.is_empty() {
-                        self.library.selected = Some(0);
-                    }
                 }
             } else if matches!(self.link, Link::Searching) {
                 if text_button(ui, icon::HEADPHONES, "Probar simulación").clicked() {
@@ -355,10 +448,10 @@ impl RaysApp {
 
     fn header(&mut self, ui: &mut Ui, area: Rect, draft: &mut Profile, rejected: &[(usize, rays_core::OutOfRange)]) {
         let on_device = self.library.selected.is_none();
-        let tools = Rect::from_min_max(pos2(area.right() - 190.0, area.top()), pos2(area.right(), area.top() + 36.0));
+        let tools = Rect::from_min_max(pos2(area.right() - 184.0, area.top()), pos2(area.right(), area.top() + 36.0));
         let title = Rect::from_min_max(area.min, pos2(tools.left() - 12.0, area.top() + 38.0));
         if on_device {
-            ui.painter().text(title.left_center(), Align2::LEFT_CENTER, "Mis Rays", theme::semibold(27.0), TEXT);
+            ui.painter().text(title.left_center() - vec2(0.0, 3.0), Align2::LEFT_CENTER, "Mis Rays", theme::semibold(27.0), TEXT);
         } else {
             ui.scope_builder(UiBuilder::new().max_rect(title), |ui| {
                 let edit = TextEdit::singleline(&mut draft.name).font(theme::semibold(27.0)).frame(Frame::NONE).char_limit(60);
@@ -376,13 +469,42 @@ impl RaysApp {
             let color = if n == BAND_COUNT { TEXT_2 } else { WARN };
             let text = format!("Preset {}. {n} de {BAND_COUNT} bandas coinciden con nuestro cálculo ({worst})", s.preset_name());
             (text, color, "Recalculamos cada banda y la comparamos con la que guarda el DSP".into())
+        } else if let Some(why) = self.snapshot().and_then(Snapshot::write_blocker) {
+            (format!("No puedo enviarlo a tus Rays: {why}"), WARN, String::new())
+        } else if self.snapshot().is_some() {
+            let text = match self.output {
+                Output::Sending => "Enviando la vista previa",
+                Output::Previewing => "Vista previa: suena ahora y se pierde al desconectar",
+                Output::Storing => "Guardando, no desconectes los auriculares",
+                Output::Saved => "Guardado en la memoria de tus Rays",
+            };
+            (text.to_owned(), TEXT_2, "Elige «Mis Rays» para volver a lo que tienes guardado".into())
         } else {
             ("Perfil guardado en este equipo".to_owned(), TEXT_2, self.store.dir().display().to_string())
         };
-        let line = Rect::from_min_size(area.min + vec2(0.0, 42.0), vec2(area.width(), 18.0));
+        let line =
+            Rect::from_min_size(area.min + vec2(0.0, 42.0), vec2(area.width() - if on_device { 0.0 } else { 330.0 }, 18.0));
         ui.scope_builder(UiBuilder::new().max_rect(line), |ui| {
-            ui.label(egui::RichText::new(text).font(theme::regular(13.0)).color(color)).on_hover_text(help);
+            let label = egui::Label::new(egui::RichText::new(text).font(theme::regular(13.0)).color(color)).truncate();
+            let response = ui.add(label);
+            if !help.is_empty() {
+                response.on_hover_text(help);
+            }
         });
+        if !on_device && self.can_write() {
+            let actions =
+                Rect::from_min_max(pos2(area.right() - 320.0, area.top() + 38.0), pos2(area.right(), area.top() + 70.0));
+            ui.scope_builder(UiBuilder::new().max_rect(actions).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+                let ready = self.output == Output::Previewing && self.backed_up && rejected.is_empty();
+                if primary_button(ui, icon::SAVE, "Guardar en los Rays", ready).clicked() {
+                    self.output = Output::Storing;
+                    self.worker.send(Command::Save);
+                }
+                if self.output != Output::Saved && text_button(ui, icon::UNDO, "Descartar").clicked() {
+                    self.select(ui.ctx(), None);
+                }
+            });
+        }
 
         ui.scope_builder(UiBuilder::new().max_rect(tools).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -641,7 +763,7 @@ impl eframe::App for RaysApp {
             pos2(screen.left() + SIDEBAR + MARGIN, screen.top() + TITLEBAR + 4.0),
             screen.max - vec2(MARGIN, 22.0),
         );
-        self.header(ui, Rect::from_min_size(main.min, vec2(main.width(), 64.0)), &mut draft, &rejected);
+        self.header(ui, Rect::from_min_size(main.min, vec2(main.width(), 72.0)), &mut draft, &rejected);
 
         let inspector = Rect::from_min_max(pos2(main.left(), main.bottom() - 80.0), main.max);
         let pills = Rect::from_min_max(pos2(main.left(), inspector.top() - 60.0), pos2(main.right(), inspector.top() - 20.0));
@@ -662,6 +784,7 @@ impl eframe::App for RaysApp {
         if self.current() != current {
             moving = true;
         }
+        self.follow();
         moving |= self.overlay(ui, dt);
         window::resize_edges(ui);
 
@@ -680,6 +803,7 @@ impl eframe::App for RaysApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.worker.stop();
         if self.dirty_since.is_some()
             && let Err(e) = self.store.save(&self.library)
         {

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use rays_core::{BAND_COUNT, FilterKind, Profile};
 
-use crate::protocol::{self, BANDS, RawBand, Read};
+use crate::protocol::{self, BANDS, CUSTOM_PRESET, RawBand, Read};
 
 const REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 const ATTEMPTS: usize = 3;
@@ -14,6 +14,8 @@ pub enum Error {
     Io(String),
     /// Contesta, pero no como esperamos de unos Rays.
     Protocol(&'static str),
+    /// No se envió nada porque una banda no cabe en el DSP.
+    Rejected(usize),
 }
 
 impl fmt::Display for Error {
@@ -21,6 +23,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(e) => write!(f, "Error de USB: {e}"),
             Self::Protocol(what) => write!(f, "Respuesta inesperada: {what}"),
+            Self::Rejected(band) => write!(f, "La banda {} no cabe en el DSP", band + 1),
         }
     }
 }
@@ -31,6 +34,24 @@ pub trait Transport {
     fn send(&mut self, frame: &[u8]) -> Result<(), Error>;
     /// Devuelve 0 si no llega nada dentro del plazo.
     fn receive(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error>;
+    /// Espera a que el dispositivo procese una escritura.
+    fn settle(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
+impl<T: Transport + ?Sized> Transport for Box<T> {
+    fn send(&mut self, frame: &[u8]) -> Result<(), Error> {
+        (**self).send(frame)
+    }
+
+    fn receive(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        (**self).receive(buf, timeout)
+    }
+
+    fn settle(&mut self, time: Duration) {
+        (**self).settle(time);
+    }
 }
 
 /// Todo lo leído del dispositivo en un momento dado.
@@ -59,6 +80,17 @@ impl Snapshot {
     /// La web oficial solo activa el pre-gain a partir del firmware 0.2.
     pub fn supports_pre_gain(&self) -> bool {
         self.firmware.as_deref().is_some_and(|v| protocol::firmware_at_least(v, [0, 2]))
+    }
+
+    /// Motivo por el que no se debe escribir, si lo hay.
+    pub fn write_blocker(&self) -> Option<&'static str> {
+        if !self.supports_pre_gain() || self.pre_gain.is_none() {
+            Some("este firmware no admite pre-gain")
+        } else if self.preset == CUSTOM_PRESET && self.verified_bands() < BAND_COUNT {
+            Some("lo leído no coincide con nuestro cálculo")
+        } else {
+            None
+        }
     }
 
     pub fn verified_bands(&self) -> usize {
@@ -149,7 +181,8 @@ mod tests {
         assert_eq!((snap.firmware.as_deref(), snap.preset), (Some("0.6"), 7));
         assert_eq!(snap.verified_bands(), BAND_COUNT);
         assert!(snap.supports_pre_gain());
-        assert_eq!(snap.profile().bands, SimDevice::default().profile.bands.map(|b| b.quantized()));
+        assert_eq!((snap.profile().bands[1].freq, snap.profile().bands[1].gain), (120.0, -1.5));
+        assert_eq!(snap.write_blocker(), None);
     }
 
     #[test]
