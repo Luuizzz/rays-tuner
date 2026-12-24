@@ -4,6 +4,7 @@
 //! No hay ningún comando de firmware.
 
 mod device;
+mod journal;
 mod protocol;
 mod session;
 mod sim;

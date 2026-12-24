@@ -1,19 +1,34 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod auto;
 mod backdrop;
 mod curve;
 mod files;
 mod motion;
+mod rules;
 mod settings;
 mod store;
+mod system;
 mod theme;
+mod tray;
+mod watch;
 mod widgets;
 mod window;
 
 use eframe::egui::ViewportBuilder;
 
 fn main() -> eframe::Result {
+    match tray::instance() {
+        tray::Instance::First => {}
+        tray::Instance::Shown => return Ok(()),
+        tray::Instance::Stuck => {
+            let text =
+                "Rays Tuner ya está abierto, pero no responde. Ciérralo desde el Administrador de tareas y vuelve a abrirlo.";
+            rfd::MessageDialog::new().set_title("Rays Tuner").set_description(text).show();
+            return Ok(());
+        }
+    }
     let dirs = directories::ProjectDirs::from("", "", "RaysTuner");
     let dir = dirs.map_or_else(|| "RaysTuner".into(), |d| d.data_dir().to_owned());
     let settings = settings::Settings::load(&dir);

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use eframe::egui::{
@@ -8,13 +9,17 @@ use eframe::glow;
 use rays_core::{BAND_COUNT, Band, FilterKind, MAX_FREQ, MAX_GAIN, MAX_Q, MIN_FREQ, MIN_GAIN, MIN_PRE_GAIN, MIN_Q, Profile};
 use rays_hid::{Check, Command, Event, Link, Snapshot, Worker};
 
+use crate::auto;
 use crate::backdrop::{Backdrop, Look};
 use crate::curve::Curve;
 use crate::files::{Done, Files, reveal};
 use crate::motion::{SNAPPY, SOFT, Spring, smoothstep};
+use crate::rules::Rule;
 use crate::settings::{Action, Settings};
 use crate::store::{Library, Store, file_stem};
 use crate::theme::{self, DANGER, OK, TEXT, TEXT_2, TEXT_3, WARN, icon, white};
+use crate::tray::{Ask, Tray};
+use crate::watch::Watcher;
 use crate::widgets::{
     Knob, focus_ring, format_db, format_hz, icon_button, parse_hz, parse_number, primary_button, switch, text_button,
 };
@@ -40,6 +45,14 @@ enum Output {
     Previewing,
     /// Guardando en flash.
     Storing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// Un perfil, o lo guardado en los Rays.
+    Sound,
+    Auto,
+    Settings,
 }
 
 struct Toast {
@@ -123,7 +136,7 @@ fn parameters(band: &Band) -> [f32; 3] {
 
 pub struct RaysApp {
     settings: Settings,
-    settings_open: bool,
+    page: Page,
     settings_changed: Option<f64>,
     /// Tamaño de interfaz con el que se fijó el mínimo de la ventana.
     sized_for: f32,
@@ -154,6 +167,28 @@ pub struct RaysApp {
     clock: f32,
     last_active: f64,
     focused: bool,
+    watcher: Watcher,
+    /// Regla cuyo perfil suena ahora.
+    playing: Option<Rule>,
+    /// Regla que espera a que termine la prueba manual en esta ventana.
+    held: Option<Rule>,
+    /// App cuyo perfil no se pudo enviar. No se insiste hasta reconectar.
+    failed: Option<String>,
+    tray: Tray,
+    /// Escondida en la bandeja.
+    hidden: bool,
+    quitting: bool,
+}
+
+/// Un perfil que solo cambió de nombre entre dos versiones de la lista.
+fn renamed(before: &[Profile], after: &[Profile]) -> Option<(String, String)> {
+    let names = |list: &[Profile]| list.iter().map(|p| p.name.clone()).collect::<BTreeSet<_>>();
+    let (old, new) = (names(before), names(after));
+    let (mut gone, mut come) = (old.difference(&new), new.difference(&old));
+    let (from, to) = (gone.next()?, come.next()?);
+    let find = |list: &[Profile], name: &str| list.iter().find(|p| p.name == name).cloned();
+    let same = Profile { name: to.clone(), ..find(before, from)? } == find(after, to)?;
+    (same && gone.next().is_none() && come.next().is_none()).then(|| (from.clone(), to.clone()))
 }
 
 impl RaysApp {
@@ -163,12 +198,16 @@ impl RaysApp {
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut store = Store::new(dir, settings.profiles_dir.clone());
         let (library, warning) = store.load();
-        let ctx = cc.egui_ctx.clone();
+        let journal = store.dir().join("en_ram.json");
+        let wake = || {
+            let ctx = cc.egui_ctx.clone();
+            move || ctx.request_repaint()
+        };
         let start = library.selected.and_then(|i| library.profiles.get(i)).cloned().unwrap_or_else(|| Profile::flat(""));
         Self {
             store,
             files: Files::new(),
-            worker: Worker::spawn(simulate, move || ctx.request_repaint()),
+            worker: Worker::spawn(simulate, Some(journal), wake()),
             backdrop: Backdrop::new(cc.gl.as_ref()),
             link: Link::Searching,
             output: Output::Saved,
@@ -185,8 +224,15 @@ impl RaysApp {
             dirty_since: None,
             band: 0,
             motion: Motion::at(&start, &settings),
+            watcher: Watcher::spawn(settings.auto.clone(), wake()),
+            tray: Tray::spawn(wake()),
+            playing: None,
+            held: None,
+            failed: None,
+            hidden: false,
+            quitting: false,
             settings,
-            settings_open: false,
+            page: Page::Sound,
             settings_changed: None,
             sized_for: 1.0,
             toast: warning.map(|text| Toast { text, color: WARN, since: 0.0 }),
@@ -226,7 +272,7 @@ impl RaysApp {
 
     fn select(&mut self, ctx: &Context, selected: Option<usize>) {
         self.library.selected = selected;
-        (self.settings_open, self.comparing) = (false, false);
+        (self.page, self.comparing) = (Page::Sound, false);
         self.touch(ctx);
     }
 
@@ -255,7 +301,11 @@ impl RaysApp {
                 if !self.editing {
                     self.remember();
                 }
-                self.library.profiles[i] = draft;
+                let old = std::mem::replace(&mut self.library.profiles[i], draft);
+                let new = self.library.profiles[i].clone();
+                if !self.library.profiles.iter().any(|p| p.name == old.name) {
+                    self.follow_rename(renamed(&[old], &[new]));
+                }
                 self.touch(ctx);
             }
             None => {
@@ -268,15 +318,32 @@ impl RaysApp {
 
     fn undo(&mut self, ctx: &Context) {
         if let Some(previous) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.library, previous));
+            let old = std::mem::replace(&mut self.library, previous);
+            self.follow_rename(renamed(&old.profiles, &self.library.profiles));
+            self.redo.push(old);
             self.touch(ctx);
         }
     }
 
     fn redo(&mut self, ctx: &Context) {
         if let Some(next) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.library, next));
+            let old = std::mem::replace(&mut self.library, next);
+            self.follow_rename(renamed(&old.profiles, &self.library.profiles));
+            self.undo.push(old);
             self.touch(ctx);
+        }
+    }
+
+    /// Las reglas siguen a su perfil si cambia de nombre.
+    fn follow_rename(&mut self, change: Option<(String, String)>) {
+        let Some((from, to)) = change else { return };
+        let mut touched = false;
+        for rule in self.settings.auto.rules.iter_mut().filter(|r| r.profile == from) {
+            rule.profile.clone_from(&to);
+            touched = true;
+        }
+        if touched {
+            self.settings_changed = Some(0.0);
         }
     }
 
@@ -318,7 +385,7 @@ impl RaysApp {
             self.comparing = !self.comparing;
         }
         if pressed(Modifiers::COMMAND, Key::Comma) {
-            self.settings_open = !self.settings_open;
+            self.toggle(Page::Settings);
         }
         if pressed(Modifiers::COMMAND, Key::S) {
             if self.library.selected.is_none() {
@@ -327,6 +394,10 @@ impl RaysApp {
                 self.store_in_rays();
             }
         }
+    }
+
+    fn toggle(&mut self, page: Page) {
+        self.page = if self.page == page { Page::Sound } else { page };
     }
 
     fn save_now(&mut self, ctx: &Context) {
@@ -343,6 +414,7 @@ impl RaysApp {
         } else if let Some(profiles) = self.store.changed() {
             let name = self.library.selected.map(|i| self.library.profiles[i].name.clone());
             self.library.selected = name.and_then(|name| profiles.iter().position(|p| p.name == name));
+            self.follow_rename(renamed(&self.library.profiles, &profiles));
             self.library.profiles = profiles;
             self.undo.clear();
             self.redo.clear();
@@ -461,17 +533,63 @@ impl RaysApp {
         custom && self.device.as_ref().is_some_and(|d| same_gain(d) && d.bands == profile.bands.map(Band::quantized))
     }
 
-    /// Hace que suene lo que se ve. No toca la memoria de los auriculares.
+    /// Perfil de la app que manda ahora, si se puede enviar.
+    fn automatic(&self) -> Option<(Rule, Profile)> {
+        let find = |rule: &Rule| self.library.profiles.iter().find(|p| p.name == rule.profile && p.rejected().is_empty());
+        let rule = self.watcher.active(|rule| find(rule).is_some())?;
+        let profile = find(&rule)?.clone();
+        Some((rule, profile))
+    }
+
+    /// Lo que pide el usuario desde esta ventana. `None` si no está probando nada.
+    fn manual(&self) -> Option<Profile> {
+        if self.comparing {
+            // Con el mismo pre-gain, para que solo cambie la ecualización y no el volumen.
+            let pre_gain = self.current().effective_pre_gain();
+            return Some(Profile { pre_gain, auto_pre_gain: false, ..Profile::flat("") });
+        }
+        self.library.selected.map(|_| self.current())
+    }
+
+    /// Único sitio que decide qué suena: lo que se prueba en la ventana, el perfil de la app que
+    /// manda o lo guardado, en ese orden. No toca la memoria de los auriculares.
     fn follow(&mut self) {
         if !self.can_write() || self.output == Output::Storing {
             return;
         }
-        let wanted = if self.comparing {
-            // Con el mismo pre-gain, para que solo cambie la ecualización y no el volumen.
-            let pre_gain = self.current().effective_pre_gain();
-            Some(Profile { pre_gain, auto_pre_gain: false, ..Profile::flat("") })
+        let mut auto = self.automatic();
+        if self.failed.is_some() && self.failed.as_ref() == auto.as_ref().map(|(rule, _)| &rule.app) {
+            auto = None;
         } else {
-            self.library.selected.map(|_| self.current())
+            self.failed = None;
+        }
+        let testing = self.focused && self.page != Page::Auto && self.manual().is_some();
+        self.held = None;
+        let before = self.playing.take();
+        let wanted = match auto {
+            Some((rule, _)) if testing => {
+                self.held = Some(rule);
+                self.manual()
+            }
+            Some((rule, profile)) => {
+                let shown = self.library.selected.is_some().then(|| self.current().name);
+                if shown.is_some_and(|name| name != rule.profile) {
+                    self.library.selected = None;
+                }
+                self.comparing = false;
+                if before.as_ref().map(|b| &b.app) != Some(&rule.app) {
+                    // Por si la web cambió los auriculares desde la última lectura: eso es lo que hay que respetar.
+                    self.worker.send(Command::Sync);
+                }
+                self.playing = Some(rule);
+                Some(profile)
+            }
+            None => {
+                if before.is_some() && !testing {
+                    self.library.selected = None;
+                }
+                self.manual()
+            }
         };
         let wanted = wanted.filter(|p| !self.is_saved(p));
         match (&wanted, &self.sent) {
@@ -502,6 +620,7 @@ impl RaysApp {
                         self.adopt(ctx, snapshot, *simulated);
                         // Al conectar se muestra lo que suena de verdad.
                         self.library.selected = None;
+                        self.failed = None;
                     } else if self.library.selected.is_none()
                         && !matches!(link, Link::Reading)
                         && !self.library.profiles.is_empty()
@@ -511,7 +630,7 @@ impl RaysApp {
                     if !matches!(link, Link::Ready { .. } | Link::Reading) {
                         self.device = None;
                     }
-                    (self.output, self.sent) = (Output::Saved, None);
+                    (self.output, self.sent, self.playing) = (Output::Saved, None, None);
                     self.link = link;
                 }
                 Event::Previewing(check) => {
@@ -526,10 +645,22 @@ impl RaysApp {
                         let simulated = *simulated;
                         self.adopt(ctx, &snapshot, simulated);
                     }
-                    if self.output == Output::Saved {
-                        (self.library.selected, self.sent) = (None, None);
-                        self.say(ctx, "Tus Rays cambiaron desde otro programa. Ya ves lo que tienen ahora", OK);
+                    // Si hay un envío en camino, solo cambia aquello a lo que se volverá después.
+                    if matches!(self.output, Output::Saved | Output::Previewing) {
+                        (self.library.selected, self.comparing) = (None, false);
+                        (self.output, self.sent) = (Output::Saved, None);
+                        let what = match self.playing.take() {
+                            Some(rule) => {
+                                self.watcher.dismiss(&rule.app);
+                                format!("Desactivé el perfil de {} para no pisarlo", rule.app)
+                            }
+                            None => "Ya ves lo que tienen ahora".to_owned(),
+                        };
+                        self.say(ctx, format!("Tus Rays cambiaron desde otro programa. {what}"), OK);
                     }
+                }
+                Event::Recovered => {
+                    self.say(ctx, "La app se había cerrado de golpe. Devolví a tus Rays su sonido guardado", OK);
                 }
                 Event::Saved(snapshot) => {
                     if let Link::Ready { snapshot: old, simulated } = &mut self.link {
@@ -547,6 +678,7 @@ impl RaysApp {
                     self.output = Output::Saved;
                     self.library.selected = None;
                     self.sent = None;
+                    self.failed = self.playing.take().map(|rule| rule.app);
                     self.say(ctx, format!("{e}. Volví a tu sonido anterior"), DANGER);
                 }
             }
@@ -578,7 +710,7 @@ impl RaysApp {
         paint.text(area.min + vec2(46.0, 26.0), Align2::LEFT_CENTER, "Rays Tuner", theme::semibold(15.0), TEXT);
 
         let card = Rect::from_min_max(pos2(area.left() + 12.0, area.bottom() - 116.0), area.max - vec2(12.0, 12.0));
-        let body = Rect::from_min_max(area.min + vec2(12.0, 62.0), pos2(area.right() - 12.0, card.top() - 54.0));
+        let body = Rect::from_min_max(area.min + vec2(12.0, 62.0), pos2(area.right() - 12.0, card.top() - 92.0));
         let mut moving = false;
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -602,7 +734,7 @@ impl RaysApp {
                 "Mis Rays",
                 icon::HEADPHONES,
                 device_accent,
-                !self.settings_open && self.library.selected.is_none(),
+                self.page == Page::Sound && self.library.selected.is_none(),
                 self.device.is_some(),
             ) {
                 self.select(ui.ctx(), None);
@@ -646,7 +778,7 @@ impl RaysApp {
                             &p.name,
                             icon::PROFILE,
                             Some(self.settings.accent(theme::tilt(p))),
-                            !self.settings_open && self.library.selected == Some(i),
+                            self.page == Page::Sound && self.library.selected == Some(i),
                             true,
                         ) {
                             clicked = Some(i);
@@ -668,17 +800,25 @@ impl RaysApp {
             let marker = Rect::from_min_size(pos2(body.left(), y), vec2(body.width(), 36.0));
             let limit = if self.library.selected.is_some() && !moving { list.inner_rect } else { body };
             let marker = marker.intersect(limit);
-            if marker.is_positive() && !self.settings_open && position != Some(None) {
+            if marker.is_positive() && self.page == Page::Sound && position != Some(None) {
                 ui.painter().set(slot, egui::Shape::rect_filled(marker, 9.0, white(0.11)));
             }
         });
-        let bottom = Rect::from_min_max(pos2(body.left(), card.top() - 46.0), pos2(body.right(), card.top() - 10.0));
+        let bottom = Rect::from_min_max(pos2(body.left(), card.top() - 84.0), pos2(body.right(), card.top() - 10.0));
         ui.scope_builder(UiBuilder::new().max_rect(bottom), |ui| {
-            if self.settings_open {
-                ui.painter().rect_filled(bottom, 9.0, white(0.11));
-            }
-            if row(ui, "Ajustes", icon::SETTINGS, Some(TEXT_2), self.settings_open, true) {
-                self.settings_open = !self.settings_open;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let color = if self.playing.is_some() { OK } else { TEXT_2 };
+            for (page, name, glyph, color) in
+                [(Page::Auto, "Automático", icon::AUTO, color), (Page::Settings, "Ajustes", icon::SETTINGS, TEXT_2)]
+            {
+                let open = self.page == page;
+                if open {
+                    let at = Rect::from_min_size(ui.cursor().min, vec2(bottom.width(), 36.0));
+                    ui.painter().rect_filled(at, 9.0, white(0.11));
+                }
+                if row(ui, name, glyph, Some(color), open, true) {
+                    self.toggle(page);
+                }
             }
         });
         self.device_card(ui, card);
@@ -694,7 +834,15 @@ impl RaysApp {
                 let firmware = snapshot.firmware.as_deref().unwrap_or("desconocido");
                 let title = if *simulated { "Rays simulados" } else { "Rays conectados" };
                 let mode = if snapshot.write_blocker().is_some() { ", solo lectura" } else { "" };
-                (if *simulated { WARN } else { OK }, title, format!("Firmware {firmware}{mode}"), *simulated)
+                (
+                    if *simulated { WARN } else { OK },
+                    title,
+                    match &self.playing {
+                        Some(rule) => format!("«{}» por {}", rule.profile, rule.app),
+                        None => format!("Firmware {firmware}{mode}"),
+                    },
+                    *simulated,
+                )
             }
             Link::Failed(e) => (DANGER, "No pude leerlos", e.to_string(), false),
         };
@@ -741,6 +889,9 @@ impl RaysApp {
         } else if self.comparing {
             let help = "Usa el mismo pre-gain que tu perfil, para comparar a igual nivel".to_owned();
             ("Comparando: ahora suena sin ecualizar".to_owned(), WARN, help)
+        } else if let Some(rule) = &self.playing {
+            let help = "Vuelve a sonar lo guardado en tus Rays al cerrar la app o al desactivar su perfil".to_owned();
+            (format!("Ahora suena «{}» por {}", rule.profile, rule.app), OK, help)
         } else if let (true, Some(s)) = (on_device, self.snapshot()) {
             let n = s.verified_bands();
             let worst =
@@ -755,6 +906,9 @@ impl RaysApp {
             (format!("No puedo enviarlo a tus Rays: {why}"), WARN, String::new())
         } else if let (Output::Previewing, Some(problem)) = (self.output, &self.check.problem) {
             (format!("Suena, pero no puedo guardarlo: {problem}"), WARN, self.check.detail.clone())
+        } else if let (Output::Previewing, Some(rule)) = (self.output, &self.held) {
+            let help = format!("El perfil «{}» entra al salir de esta ventana o al pulsar «Descartar»", rule.profile);
+            (format!("Vista previa: el perfil de {} espera", rule.app), TEXT_2, help)
         } else if self.snapshot().is_some() {
             let text = match self.output {
                 Output::Sending => "Enviando la vista previa",
@@ -784,6 +938,11 @@ impl RaysApp {
             ui.scope_builder(UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
                 if primary_button(ui, icon::SAVE, "Guardar como perfil", blocker.is_none()).clicked() {
                     self.save_device_as(ui.ctx());
+                }
+                if let Some(rule) = &self.playing
+                    && text_button(ui, icon::PAUSE, "Desactivar").on_hover_text("Hasta que cierres la app").clicked()
+                {
+                    self.watcher.dismiss(&rule.app);
                 }
             });
         }
@@ -1037,17 +1196,74 @@ fn elided(ui: &Ui, left: Pos2, width: f32, text: &str, font: FontId, color: Colo
     ui.painter().galley(left - vec2(0.0, galley.size().y / 2.0), galley, color);
 }
 
+impl RaysApp {
+    /// Esconde la ventana. La app sigue junto al reloj, sin dibujar nada.
+    fn hide(&mut self, ctx: &Context) {
+        if self.dirty_since.is_some() {
+            self.save_now(ctx);
+        }
+        if !std::mem::replace(&mut self.settings.tray_noted, true) {
+            self.tray
+                .notify("Rays Tuner sigue abierto", "Está aquí, junto al reloj. Para cerrarlo del todo, clic derecho y «Salir»");
+        }
+        self.save_settings(ctx);
+        (self.hidden, self.focused) = (true, false);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn unhide(&mut self, ctx: &Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn attend_tray(&mut self, ctx: &Context) {
+        while let Some(ask) = self.tray.poll() {
+            match ask {
+                Ask::Open => self.unhide(ctx),
+                Ask::Auto(on) => {
+                    self.settings.auto.on = on;
+                    self.save_settings(ctx);
+                }
+                Ask::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        let closing = !self.hidden && !self.quitting && ctx.input(|i| i.viewport().close_requested());
+        if closing && self.settings.to_tray && self.tray.is_shown() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+    }
+}
+
 impl eframe::App for RaysApp {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let ctx = &ctx;
+    /// Todo lo que debe seguir funcionando con la ventana escondida.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive(ctx);
-        self.fit_zoom(ctx);
-        let focused = ctx.input(|i| i.focused);
+        self.attend_tray(ctx);
+        let focused = !self.hidden && ctx.input(|i| i.focused);
         if focused && !self.focused {
             self.catch_up(ctx);
         }
         self.focused = focused;
+        self.watcher.set_auto(&self.settings.auto);
+        self.watcher.browse(self.page == Page::Auto && focused);
+        self.follow();
+        let tip = match &self.playing {
+            Some(rule) => format!("Rays Tuner\n«{}» por {}", rule.profile, rule.app),
+            None => "Rays Tuner".to_owned(),
+        };
+        self.tray.update(&tip, self.settings.auto.on);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        self.fit_zoom(ctx);
         let free = ctx.input(|i| i.viewport().maximized != Some(true) && i.viewport().minimized != Some(true));
         if free {
             let size = ctx.viewport_rect().size() * ctx.zoom_factor();
@@ -1092,9 +1308,17 @@ impl eframe::App for RaysApp {
             pos2(screen.left() + SIDEBAR + MARGIN, screen.top() + TITLEBAR + 4.0),
             screen.max - vec2(MARGIN, 22.0),
         );
-        if self.settings_open {
+        if self.page != Page::Sound {
             let before = self.settings.clone();
-            let action = self.settings.show(ui, main, colors, &self.store.profiles_dir());
+            let action = if self.page == Page::Auto {
+                let fits = |p: &Profile| (p.name.clone(), p.rejected().is_empty());
+                let profiles: Vec<_> = self.library.profiles.iter().map(fits).collect();
+                let page = auto::Page { watcher: &self.watcher, profiles: &profiles, playing: self.playing.as_ref(), accent };
+                page.show(ui, main, &mut self.settings.auto);
+                None
+            } else {
+                self.settings.show(ui, main, colors, &self.store.profiles_dir())
+            };
             if let Some(action) = action {
                 self.act(ctx, action);
             }
@@ -1103,7 +1327,7 @@ impl eframe::App for RaysApp {
                 moving = true;
             }
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.settings_open = false;
+                self.page = Page::Sound;
                 moving = true;
             }
         } else {
@@ -1167,5 +1391,23 @@ impl eframe::App for RaysApp {
         if let Some(gl) = gl {
             self.backdrop.destroy(gl);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pure_rename_is_followed() {
+        let list = |names: &[&str]| names.iter().map(|n| Profile::flat(*n)).collect::<Vec<_>>();
+        let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+        assert_eq!(renamed(&list(&["a", "b"]), &list(&["c", "a"])), pair("b", "c"));
+        assert_eq!(renamed(&list(&["a", "b"]), &list(&["a"])), None);
+        assert_eq!(renamed(&list(&["a"]), &list(&["a", "b"])), None);
+        assert_eq!(renamed(&list(&["a", "b"]), &list(&["c", "d"])), None);
+        let mut other = list(&["a", "c"]);
+        other[1].bands[0].gain = 3.0;
+        assert_eq!(renamed(&list(&["a", "b"]), &other), None);
     }
 }

@@ -1,4 +1,5 @@
 use std::ffi::CString;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,6 +15,8 @@ use crate::sim::SimDevice;
 const POLL: Duration = Duration::from_millis(1500);
 /// Calma necesaria tras el último cambio antes de releer para verificar.
 const QUIET: Duration = Duration::from_millis(300);
+/// Un hueco así entre vueltas significa que el equipo estuvo suspendido.
+const ASLEEP: Duration = Duration::from_secs(20);
 /// Intentos automáticos si la lectura falla justo al conectar.
 const RETRIES: u8 = 3;
 
@@ -21,7 +24,7 @@ const RETRIES: u8 = 3;
 pub enum Command {
     /// Descarta la vista previa y vuelve a leer el dispositivo.
     Refresh,
-    /// Relee por si otro programa cambió los auriculares. No interrumpe una vista previa.
+    /// Relee por si otro programa cambió los auriculares.
     Sync,
     /// Usa el dispositivo simulado en vez del USB.
     Simulate(bool),
@@ -46,7 +49,9 @@ pub enum Event {
     Link(Link),
     /// La vista previa está sonando y se releyó.
     Previewing(Check),
-    /// Otro programa cambió los auriculares.
+    /// La app se había cerrado a la fuerza y los auriculares volvieron a lo guardado.
+    Recovered,
+    /// Otro programa cambió los auriculares. Si había una vista previa, terminó.
     Changed(Box<Snapshot>),
     /// Se guardó en flash y se releyó.
     Saved(Box<Snapshot>),
@@ -63,15 +68,18 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// `wake` se llama tras cada evento, para que la interfaz se redibuje.
-    pub fn spawn(simulate: bool, wake: impl Fn() + Send + 'static) -> Self {
+    /// `wake` se llama tras cada evento, para que la interfaz se redibuje. En `journal` queda una nota
+    /// mientras suena algo sin guardar, por si la app se cierra a la fuerza.
+    pub fn spawn(simulate: bool, journal: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
         let emit = move |event| {
             let _ = outbox.send(event);
             wake();
         };
-        let work = move || Usb { emit: &emit, simulate, session: None, known: None, searching: false, failures: 0 }.run(&inbox);
+        let work = move || {
+            Usb { emit: &emit, simulate, journal, session: None, known: None, searching: false, failures: 0 }.run(&inbox);
+        };
         let thread = thread::Builder::new().name("rays-usb".into()).spawn(work).expect("no se pudo crear el hilo USB");
         Self { commands: Some(commands), events, thread: Some(thread) }
     }
@@ -106,6 +114,7 @@ impl Drop for Worker {
 struct Usb<'a> {
     emit: &'a dyn Fn(Event),
     simulate: bool,
+    journal: Option<PathBuf>,
     session: Option<Session<Box<dyn Transport>>>,
     known: Option<CString>,
     searching: bool,
@@ -118,7 +127,13 @@ impl Usb<'_> {
         let mut next_look = Instant::now();
         let mut verify_at: Option<Instant> = None;
         let mut queued: Option<Command> = None;
+        let mut awake = Instant::now();
         loop {
+            if awake.elapsed() > ASLEEP {
+                (self.session, self.known, self.failures) = (None, None, 0);
+                next_look = Instant::now();
+            }
+            awake = Instant::now();
             if Instant::now() >= next_look {
                 self.look(&mut api);
                 next_look = Instant::now() + POLL;
@@ -147,7 +162,7 @@ impl Usb<'_> {
                 }
                 Ok(Command::Restore) => {
                     verify_at = None;
-                    self.write(Session::restore);
+                    self.leave();
                 }
                 Ok(Command::Save) => {
                     verify_at = None;
@@ -158,14 +173,13 @@ impl Usb<'_> {
                     }
                 }
                 Ok(Command::Sync) => {
-                    if self.write(Session::sync) == Some(true)
-                        && let Some(session) = &self.session
-                    {
-                        (self.emit)(Event::Changed(Box::new(session.saved().clone())));
+                    if self.write(Session::sync) == Some(true) {
+                        verify_at = None;
+                        self.changed();
                     }
                 }
                 Ok(command @ (Command::Refresh | Command::Simulate(_))) => {
-                    self.write(Session::restore);
+                    self.write(Session::leave);
                     if let Command::Simulate(on) = command {
                         self.simulate = on;
                     }
@@ -182,11 +196,23 @@ impl Usb<'_> {
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     if let Some(session) = &mut self.session {
-                        let _ = session.restore();
+                        let _ = session.leave().or_else(|_| session.restore().map(|()| false));
                     }
                     return;
                 }
             }
+        }
+    }
+
+    fn leave(&mut self) {
+        if self.write(Session::leave) == Some(true) {
+            self.changed();
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(session) = &self.session {
+            (self.emit)(Event::Changed(Box::new(session.saved().clone())));
         }
     }
 
@@ -216,7 +242,9 @@ impl Usb<'_> {
         match api.as_mut().map_err(|e| Error::Io(e.to_string())).and_then(|api| find(api, self.known.as_ref())) {
             Ok(Some(path)) => {
                 self.searching = false;
-                if self.known.as_ref() != Some(&path) {
+                // Reconectados tan rápido que la ruta es la misma: la conexión anterior ya no sirve.
+                let lost = self.session.as_mut().is_some_and(|s| !s.is_alive());
+                if lost || self.known.as_ref() != Some(&path) {
                     self.failures = 0;
                     self.session = None;
                 }
@@ -244,8 +272,11 @@ impl Usb<'_> {
 
     fn start(&mut self, io: Result<Box<dyn Transport>, Error>) {
         (self.emit)(Event::Link(Link::Reading));
-        let link = match io.and_then(Session::open) {
+        let journal = self.journal.clone().filter(|_| !self.simulate);
+        let mut recovered = false;
+        let link = match io.and_then(|io| Session::open_with(io, journal)) {
             Ok(session) => {
+                recovered = session.recovered();
                 let snapshot = Box::new(session.saved().clone());
                 self.session = Some(session);
                 self.failures = 0;
@@ -257,6 +288,9 @@ impl Usb<'_> {
             }
         };
         (self.emit)(Event::Link(link));
+        if recovered {
+            (self.emit)(Event::Recovered);
+        }
     }
 }
 
@@ -348,7 +382,7 @@ mod tests {
 
     #[test]
     fn preview_and_save_through_the_worker() {
-        let worker = Worker::spawn(true, || {});
+        let worker = Worker::spawn(true, None, || {});
         assert!(matches!(next(&worker), Event::Link(Link::Ready { simulated: true, .. })));
         let mut profile = Profile::flat("x");
         for gain in 1..=6 {
@@ -363,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_rejected_profile_is_reported() {
-        let worker = Worker::spawn(true, || {});
+        let worker = Worker::spawn(true, None, || {});
         next(&worker);
         let mut profile = Profile::flat("x");
         profile.bands[7] = rays_core::Band::peaking(20_000.0, 12.0, 0.3);

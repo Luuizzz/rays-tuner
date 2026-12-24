@@ -163,6 +163,17 @@ impl RawBand {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let mut raw = [0; RAW_BAND_LEN];
+        if text.len() != RAW_BAND_LEN * 2 || !text.is_ascii() {
+            return None;
+        }
+        for (i, byte) in raw.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(Self(raw))
+    }
+
     fn u16_at(&self, at: usize) -> u16 {
         u16::from_le_bytes([self.0[at], self.0[at + 1]])
     }

@@ -4,8 +4,10 @@ Ecualizador local para los Moondrop Rays en Windows. Escrito en Rust, sin navega
 
 ## Cómo escribe en los auriculares
 
-- **Vista previa:** al elegir o editar un perfil suena al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Descartar» o al cerrar la app.
+- **Vista previa:** al elegir o editar un perfil suena al momento. Queda en la RAM de los Rays y se pierde al desconectarlos, al pulsar «Descartar» o al salir de la app.
 - **Guardar en los Rays:** lo escribe en su memoria flash. Solo ocurre al pulsar ese botón, y nunca sin un respaldo previo en disco.
+
+Mientras suena algo sin guardar, `en_ram.json` recuerda qué tenían los Rays. Si la app se cierra a la fuerza, al volver a abrirla devuelve ese sonido, salvo que los hayas desconectado o cambiado desde la web.
 
 Cada envío se relee para comprobarlo. Si algo no coincide, la vista previa sigue sonando, pero no se puede guardar en la memoria y la app muestra la diferencia. No incluye ningún comando de firmware.
 
@@ -29,6 +31,21 @@ Abre `rays-tuner.exe` con los Rays conectados por USB-C. Para probarlo sin ellos
 - El botón de la oreja (`Ctrl+B`) alterna entre tu perfil y el sonido sin ecualizar, con el mismo pre-gain.
 - En «Ajustes» (`Ctrl+,`) cambias los colores y el degradado del fondo, el movimiento, el tamaño de la interfaz y la carpeta de perfiles. Nada de eso se envía a los auriculares.
 
+### Perfiles automáticos
+
+En «Automático» eliges una app abierta y el perfil que le toca. Suenan sin guardarse en la memoria de los Rays.
+
+- **Juegos:** el perfil suena mientras el juego esté abierto, aunque cambies de ventana. Con dos juegos manda el último que usaste.
+- **Música:** entra tras 30 segundos seguidos en primer plano y sin juegos abiertos. Se queda hasta que cierres la app. Un juego tiene prioridad y, al cerrarlo, la música vuelve al momento.
+- «Desactivar» dura hasta que cierres esa app. El interruptor general también está en el icono de la bandeja.
+- Si pruebas otro perfil en la ventana, el automático espera hasta que salgas de ella.
+
+Para saber qué está abierto solo se consulta la lista pública de procesos y ventanas de Windows. No abre ni modifica los procesos de los juegos y no pide permisos de administrador.
+
+### Bandeja
+
+Cerrar la ventana la esconde junto al reloj. Para cerrar la app y volver a tu sonido guardado, clic derecho en el icono y «Salir». En «Ajustes» puedes hacer que la X cierre del todo.
+
 ### Dónde se guarda todo
 
 En `%APPDATA%\RaysTuner\data`. La app crea las carpetas si no existen.
@@ -37,7 +54,7 @@ En `%APPDATA%\RaysTuner\data`. La app crea las carpetas si no existen.
 |---|---|
 | `perfiles` | Un archivo `.json` por perfil. Puedes copiar, renombrar o borrar archivos: la app los relee al volver a ella |
 | `eliminados` | Los perfiles que borraste, por si quieres recuperarlos |
-| `ajustes.json` | Aspecto de la app, tamaño de la ventana y carpeta de perfiles elegida |
+| `ajustes.json` | Aspecto de la app, tamaño de la ventana, carpeta de perfiles y perfiles automáticos |
 | `respaldos` | Lo que tenían tus Rays, con los bytes originales |
 
 ## Estructura

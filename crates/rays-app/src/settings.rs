@@ -7,6 +7,7 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::rules::Auto;
 use crate::store::replace;
 use crate::theme::{self, TEXT, TEXT_2, TEXT_3, icon, mix, white};
 use crate::widgets::{Knob, focus_ring, parse_number, segmented, switch, text_button};
@@ -33,6 +34,12 @@ pub struct Settings {
     pub window: [f32; 2],
     /// Carpeta de perfiles elegida. `None` usa la de la app.
     pub profiles_dir: Option<PathBuf>,
+    /// Perfiles automáticos por app.
+    pub auto: Auto,
+    /// Al cerrar la ventana, la app sigue en la bandeja.
+    pub to_tray: bool,
+    /// Ya se avisó de que la app sigue en la bandeja.
+    pub tray_noted: bool,
 }
 
 impl Default for Settings {
@@ -48,6 +55,9 @@ impl Default for Settings {
             zoom: 1.0,
             window: [1120.0, 720.0],
             profiles_dir: None,
+            auto: Auto::default(),
+            to_tray: true,
+            tray_noted: false,
         }
     }
 }
@@ -71,6 +81,7 @@ impl Settings {
         self.light = fit(self.light, 0.0, 2.0, neutral.light);
         self.speed = fit(self.speed, 0.0, 3.0, neutral.speed);
         self.window = [fit(self.window[0], 960.0, 8000.0, 1120.0), fit(self.window[1], 640.0, 8000.0, 720.0)];
+        self.auto = self.auto.sanitized();
         self.zoom = fit(self.zoom, ZOOMS[0], ZOOMS[3], neutral.zoom);
         self
     }
@@ -102,7 +113,18 @@ impl Settings {
     }
 
     fn reset_look(&mut self) {
-        *self = Self { profiles_dir: self.profiles_dir.take(), window: self.window, ..Self::default() };
+        let look = Self::default();
+        *self = Self {
+            hue: look.hue,
+            second_hue: look.second_hue,
+            vividness: look.vividness,
+            glow: look.glow,
+            light: look.light,
+            speed: look.speed,
+            reduce_motion: look.reduce_motion,
+            zoom: look.zoom,
+            ..self.clone()
+        };
     }
 
     /// Página de ajustes. Los cambios se ven al momento.
@@ -168,6 +190,11 @@ impl Settings {
                         ui.add_space(28.0);
                         switch(ui, &mut self.reduce_motion, "Reducir movimiento", colors[0]);
                         ui.label(RichText::new("Reducir movimiento").font(theme::regular(12.5)).color(TEXT_2));
+                        if cfg!(windows) {
+                            ui.add_space(20.0);
+                            switch(ui, &mut self.to_tray, "Seguir en la bandeja al cerrar", colors[0]);
+                            ui.label(RichText::new("Seguir en la bandeja al cerrar").font(theme::regular(12.5)).color(TEXT_2));
+                        }
                     });
                 });
                 card(ui, "Carpeta de perfiles", 62.0, |ui, rect| {
@@ -219,7 +246,7 @@ impl Settings {
     }
 }
 
-fn inside<R>(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn inside<R>(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(rect).layout(layout), add).inner
 }
 
@@ -228,7 +255,7 @@ fn split(rect: Rect, gap: f32) -> [Rect; 2] {
     [Rect::from_min_size(rect.min, size), Rect::from_min_size(rect.min + vec2(size.x + gap, 0.0), size)]
 }
 
-fn card(ui: &mut Ui, title: &str, height: f32, add: impl FnOnce(&mut Ui, Rect)) {
+pub fn card(ui: &mut Ui, title: &str, height: f32, add: impl FnOnce(&mut Ui, Rect)) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height + 32.0 + PAD * 1.5), Sense::hover());
     ui.painter().rect_filled(rect, 16.0, Color32::from_black_alpha(72));
     ui.painter().rect_stroke(rect, 16.0, Stroke::new(1.0, white(0.055)), StrokeKind::Inside);
@@ -314,10 +341,10 @@ mod tests {
     }
 
     #[test]
-    fn resetting_the_look_keeps_the_folder() {
+    fn resetting_the_look_keeps_the_rest() {
         let folder = Some(PathBuf::from("x"));
-        let mut s = Settings { hue: Some(3.0), profiles_dir: folder.clone(), ..Settings::default() };
+        let mut s = Settings { hue: Some(3.0), to_tray: false, profiles_dir: folder.clone(), ..Settings::default() };
         s.reset_look();
-        assert_eq!(s, Settings { profiles_dir: folder, ..Settings::default() });
+        assert_eq!(s, Settings { to_tray: false, profiles_dir: folder, ..Settings::default() });
     }
 }

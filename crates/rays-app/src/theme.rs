@@ -32,6 +32,10 @@ pub mod icon {
     pub const REDO: &str = "\u{e2a0}";
     pub const COMPARE: &str = "\u{e382}";
     pub const SEARCH: &str = "\u{e151}";
+    pub const AUTO: &str = "\u{e1b4}";
+    pub const DOWN: &str = "\u{e06d}";
+    pub const PAUSE: &str = "\u{e12e}";
+    pub const PLAY: &str = "\u{e13c}";
     pub const PROFILE: &str = "\u{e29a}";
 }
 
